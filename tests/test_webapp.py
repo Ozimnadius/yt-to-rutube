@@ -294,8 +294,8 @@ def test_webapp_upload_engine_setting_validation_and_ui_controls(tmp_path: Path)
     index_html = client.get("/").text
     assert 'id="set-upload-engine"' in index_html
     assert "Движок загрузки RUTUBE" in index_html
-    assert "/static/styles.css?v=9" in index_html
-    assert "/static/app.js?v=9" in index_html
+    assert "/static/styles.css?v=10" in index_html
+    assert "/static/app.js?v=10" in index_html
     assert 'id="btn-sync-rutube"' in index_html
     assert 'value="processing"' in index_html
     assert 'value="moderation"' in index_html
@@ -995,6 +995,15 @@ def test_webapp_hidden_css_rule_and_separate_settings_tab(tmp_path: Path) -> Non
 
     js = client.get("/static/app.js").text
     assert 'switchToTab("settings")' in js
+    assert 'document.querySelectorAll(".tab-panel")' in js
+    assert '["add", "queue", "playlists", "history"]' not in js
+
+    # Проверяем, что для каждой кнопки вкладки data-tab в HTML есть свой panel-<name>
+    import re
+    tabs = re.findall(r'data-tab="([a-z]+)"', html)
+    assert tabs == ["add", "queue", "playlists", "history", "settings"]
+    for tab_name in tabs:
+        assert f'class="tab-panel" id="panel-{tab_name}"' in html
 
 
 

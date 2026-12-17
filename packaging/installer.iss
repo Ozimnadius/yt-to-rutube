@@ -2,7 +2,7 @@
 ; Файл хранится в UTF-8 с BOM для корректного отображения русского интерфейса на любом раннере.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.1"
+  #define MyAppVersion "1.0.2"
 #endif
 
 #ifndef MyAppName

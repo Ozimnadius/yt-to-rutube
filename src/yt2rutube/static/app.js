@@ -122,9 +122,8 @@ function switchToTab(target) {
     b.classList.toggle("is-active", active);
     b.setAttribute("aria-selected", active ? "true" : "false");
   });
-  ["add", "queue", "playlists", "history"].forEach((name) => {
-    const panel = $(`panel-${name}`);
-    if (panel) panel.hidden = name !== target;
+  document.querySelectorAll(".tab-panel").forEach((panel) => {
+    panel.hidden = panel.id !== `panel-${target}`;
   });
 }
 
