@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>yt-to-rutube · Панель управления</title>
+  <link id="favicon-link" rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="alternate icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/static/styles.css?v=8">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <span class="brand-dot" id="sse-indicator" title="Поток событий активен"></span>
+        <span class="brand-name">yt-to-rutube</span>
+        <span class="brand-sub">Панель канала</span>
+        <span class="brand-version" id="app-version" hidden></span>
+      </div>
+
+      <div class="status-cluster">
+        <div class="status-pill" id="auth-pill">
+          <span class="pill-dot" id="auth-dot"></span>
+          <span id="auth-label">RUTUBE: не проверена</span>
+          <button type="button" class="btn-inline" id="btn-check-auth" title="Тихо проверить сессию в профиле">Проверить</button>
+          <button type="button" class="btn-inline" id="btn-open-login" title="Открыть окно браузера для входа или капчи">Войти</button>
+        </div>
+
+        <div class="status-pill" id="git-pill" hidden>
+          <span id="git-label">Git: готов</span>
+          <button type="button" class="btn-inline" id="btn-git-pull" title="Подтянуть изменения очереди и истории с другого ПК">Подтянуть</button>
+        </div>
+
+        <button type="button" class="status-pill update-pill" id="update-pill" hidden title="Доступна новая версия программы - нажмите для перехода к установке">
+          <span class="pill-dot is-warn"></span>
+          <span id="update-pill-label">Обновление</span>
+        </button>
+
+        <label class="toggle-inline" title="Разрешить автоматическую публикацию по расписанию на этом компьютере">
+          <input type="checkbox" id="quick-schedule-toggle">
+          <span>Автопостинг на этом ПК</span>
+        </label>
+
+        <span class="slot-counter" id="slot-counter" title="Выполнено автослотов за сегодня">Слоты: 0 / 1</span>
+
+        <button type="button" class="btn-ghost btn-theme" id="btn-theme" title="Переключить тему оформления">Тема</button>
+      </div>
+    </div>
+  </header>
+
+  <section class="worker-bar" id="worker-bar">
+    <div class="worker-bar-inner">
+      <div class="worker-info">
+        <span class="state-badge" id="worker-badge">Ожидание</span>
+        <span class="worker-message" id="worker-message">Ожидание задач</span>
+        <span class="worker-next" id="worker-next"></span>
+      </div>
+      <div class="worker-progress-wrap" id="worker-progress-wrap" hidden>
+        <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+          <div class="progress-fill" id="worker-progress-fill"></div>
+        </div>
+        <span class="progress-num" id="worker-progress-num">0%</span>
+      </div>
+      <div class="worker-actions" id="worker-auth-action" hidden>
+        <button type="button" class="btn-primary btn-sm" id="btn-banner-login">Открыть окно входа / капчи</button>
+      </div>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <nav class="tabs" role="tablist" aria-label="Разделы панели">
+      <button type="button" class="tab is-active" data-tab="add" role="tab" aria-selected="true">+ Добавить</button>
+      <button type="button" class="tab" data-tab="queue" role="tab" aria-selected="false">
+        Очередь <span class="tab-count" id="queue-count">0</span>
+      </button>
+      <button type="button" class="tab" data-tab="playlists" role="tab" aria-selected="false">
+        Плейлисты YouTube <span class="tab-count" id="playlists-count">0</span>
+      </button>
+      <button type="button" class="tab" data-tab="history" role="tab" aria-selected="false">
+        История и настройки <span class="tab-count" id="history-count">0</span>
+      </button>
+    </nav>
+
+    <!-- Вкладка 1: Добавление -->
+    <section class="tab-panel" id="panel-add" role="tabpanel">
+      <div class="panel-surface">
+        <div class="mode-switch" role="radiogroup" aria-label="Тип добавления">
+          <button type="button" class="mode-btn is-active" data-mode="single">Одиночные видео</button>
+          <button type="button" class="mode-btn" data-mode="series">Сериал (плейлист RUTUBE)</button>
+          <button type="button" class="mode-btn" data-mode="playlist">Подписка на YouTube-плейлист</button>
+        </div>
+
+        <!-- Форма для одиночных видео и сериалов -->
+        <div id="add-videos-block">
+          <div class="field-row" id="series-title-row" hidden>
+            <label class="field-label" for="input-series-title">Название плейлиста-сериала на RUTUBE</label>
+            <input type="text" id="input-series-title" class="text-input" maxlength="100"
+              placeholder="Если оставить пустым, подставится название первой серии">
+          </div>
+
+          <div class="field-row">
+            <label class="field-label" for="input-urls">Ссылки на видео YouTube (по одной на строке)</label>
+            <textarea id="input-urls" class="textarea-input" rows="5"
+              placeholder="https://youtu.be/...&#10;https://www.youtube.com/watch?v=..."></textarea>
+          </div>
+
+          <div class="form-toolbar">
+            <div class="toolbar-field">
+              <label class="field-label-inline" for="preview-cat-override">Категория:</label>
+              <select id="preview-cat-override" class="select-input">
+                <option value="">Автоподбор по описанию и тегам</option>
+              </select>
+            </div>
+            <div class="toolbar-actions">
+              <button type="button" class="btn-ghost" id="btn-clear-preview">Очистить</button>
+              <button type="button" class="btn-primary" id="btn-fetch-preview">Подтянуть превью</button>
+            </div>
+          </div>
+
+          <div id="preview-container" class="preview-section" hidden>
+            <div class="section-head">
+              <h2 class="section-title">Предпросмотр перед добавлением</h2>
+              <span class="section-hint" id="preview-summary"></span>
+            </div>
+            <div id="preview-list" class="video-rows"></div>
+            <div class="form-footer">
+              <button type="button" class="btn-secondary" id="btn-enqueue-only">Добавить в очередь</button>
+              <button type="button" class="btn-primary" id="btn-enqueue-and-run">Добавить и выложить сейчас</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Форма для подписки на YouTube-плейлист -->
+        <div id="add-playlist-block" hidden>
+          <div class="field-row">
+            <label class="field-label" for="input-playlist-url">Ссылка на плейлист YouTube</label>
+            <input type="url" id="input-playlist-url" class="text-input"
+              placeholder="https://www.youtube.com/playlist?list=... или ссылка на ролик с параметром &list=...">
+          </div>
+          <div class="grid-2">
+            <div class="field-row">
+              <label class="field-label" for="input-playlist-title">Название подписки (необязательно)</label>
+              <input type="text" id="input-playlist-title" class="text-input"
+                placeholder="Считается автоматически из YouTube">
+            </div>
+            <div class="field-row">
+              <label class="field-label" for="select-playlist-category">Категория для роликов плейлиста</label>
+              <select id="select-playlist-category" class="select-input">
+                <option value="">Автоподбор для каждого ролика</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-footer">
+            <button type="button" class="btn-primary" id="btn-add-playlist">Подключить плейлист</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Вкладка 2: Очередь -->
+    <section class="tab-panel" id="panel-queue" role="tabpanel" hidden>
+      <div class="section-toolbar">
+        <div>
+          <h2 class="section-title">Очередь публикаций</h2>
+          <p class="section-hint">Синхронизируется через Git между рабочим и домашним ПК. Сериал считается за 1 слот расписания.</p>
+        </div>
+        <div class="toolbar-actions">
+          <button type="button" class="btn-secondary" id="btn-run-next-slot">Выложить 1 следующий слот</button>
+          <button type="button" class="btn-primary" id="btn-run-all-queue">Запустить всю очередь</button>
+        </div>
+      </div>
+
+      <div id="queue-list" class="queue-stack"></div>
+    </section>
+
+    <!-- Вкладка 3: Плейлисты YouTube -->
+    <section class="tab-panel" id="panel-playlists" role="tabpanel" hidden>
+      <div class="section-toolbar">
+        <div>
+          <h2 class="section-title">Подписки на YouTube-плейлисты</h2>
+          <p class="section-hint">Когда ручная очередь пуста, автопостинг берёт следующий ещё не опубликованный ролик из активного плейлиста.</p>
+        </div>
+        <div class="toolbar-actions">
+          <button type="button" class="btn-secondary" id="btn-run-playlist-slot">Выложить следующий ролик сейчас</button>
+        </div>
+      </div>
+
+      <div id="playlists-list" class="queue-stack"></div>
+    </section>
+
+    <!-- Вкладка 4: История и настройки -->
+    <section class="tab-panel" id="panel-history" role="tabpanel" hidden>
+      <div class="panel-surface settings-surface">
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Настройки расписания и этого компьютера</h2>
+            <p class="section-hint">Сохраняются локально в config.json (не перезаписывают настройки второго ПК).</p>
+          </div>
+          <button type="button" class="btn-primary" id="btn-save-settings">Сохранить настройки</button>
+        </div>
+
+        <div class="settings-grid">
+          <label class="check-row">
+            <input type="checkbox" id="set-schedule-enabled">
+            <span>Автопостинг по расписанию активен на этом ПК</span>
+          </label>
+
+          <label class="check-row">
+            <input type="checkbox" id="set-catch-up">
+            <span>Догонять пропущенный слот при включении ПК позже назначенного часа</span>
+          </label>
+
+          <label class="check-row">
+            <input type="checkbox" id="set-headless">
+            <span>Фоновый режим браузера без видимого окна (headless)</span>
+          </label>
+
+          <label class="check-row">
+            <input type="checkbox" id="set-autostart">
+            <span>Запускать в системном трее вместе с Windows</span>
+          </label>
+        </div>
+
+        <div class="grid-3 settings-inputs">
+          <div class="field-row">
+            <label class="field-label" for="set-schedule-time">Время ежедневного запуска</label>
+            <input type="time" id="set-schedule-time" class="text-input" value="18:00">
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="set-daily-limit">Лимит автослотов в день</label>
+            <input type="number" id="set-daily-limit" class="text-input" min="1" max="20" value="1">
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="set-max-height">Макс. качество скачивания</label>
+            <select id="set-max-height" class="select-input">
+              <option value="1080">1080p (Full HD, рекомендуемое)</option>
+              <option value="720">720p (HD)</option>
+              <option value="1440">1440p (2K)</option>
+              <option value="2160">2160p (4K)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-row">
+          <label class="field-label" for="set-upload-engine">Движок загрузки RUTUBE</label>
+          <select id="set-upload-engine" class="select-input">
+            <option value="auto">Авто: прямой HTTP API + откат на браузер (рекомендуется)</option>
+            <option value="api">Только прямой HTTP API (без браузера)</option>
+            <option value="browser">Только браузер Chrome / Playwright (классический)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="panel-surface settings-surface" id="data-dir-card">
+        <div class="section-head">
+          <div>
+            <div class="data-dir-title-row">
+              <h2 class="section-title">База данных и синхронизация между ПК</h2>
+              <span class="state-badge" id="data-dir-mode-badge">Локально на этом ПК</span>
+            </div>
+            <p class="section-hint">
+              Здесь хранятся history.json, queue.json и playlists.json. Выберите папку облачного диска (Яндекс Диск, Google Диск, OneDrive) или локальный Git-репозиторий для синхронизации между ПК.
+            </p>
+          </div>
+          <span class="section-hint" id="settings-app-version"></span>
+        </div>
+
+        <div class="data-dir-current">
+          <span class="data-dir-current-label">Текущая папка базы:</span>
+          <code id="data-dir-current-path" class="data-dir-path"></code>
+        </div>
+
+        <div class="field-row">
+          <label class="field-label" for="input-data-dir">Путь к папке базы данных</label>
+          <div class="path-input-row">
+            <input type="text" id="input-data-dir" class="text-input"
+              placeholder="Например: C:\Users\Name\YandexDisk\yt-to-rutube">
+            <button type="button" class="btn-secondary" id="btn-choose-data-dir">Выбрать папку...</button>
+          </div>
+        </div>
+
+        <label class="check-row">
+          <input type="checkbox" id="set-copy-missing-data" checked>
+          <span>Перенести локальные файлы, если в новой папке их ещё нет</span>
+        </label>
+
+        <div class="form-footer">
+          <button type="button" class="btn-ghost" id="btn-reset-data-dir">Сбросить на локальную</button>
+          <button type="button" class="btn-primary" id="btn-save-data-dir">Сохранить папку базы</button>
+        </div>
+      </div>
+
+      <div class="panel-surface settings-surface" id="updates-card">
+        <div class="section-head">
+          <div>
+            <div class="data-dir-title-row">
+              <h2 class="section-title">Обновления программы и yt-dlp</h2>
+              <span class="state-badge" id="update-status-badge">Не проверялось</span>
+            </div>
+            <p class="section-hint" id="update-status-text">
+              Обновления загружаются с GitHub Releases с обязательной проверкой контрольной суммы SHA-256.
+            </p>
+          </div>
+          <div class="toolbar-actions">
+            <button type="button" class="btn-secondary" id="btn-check-updates">Проверить обновления</button>
+            <button type="button" class="btn-primary" id="btn-install-update" hidden>Установить обновление</button>
+          </div>
+        </div>
+
+        <div class="updates-meta-row">
+          <span>Текущая версия программы: <strong id="update-current-version"></strong></span>
+          <span class="section-hint" id="update-last-checked"></span>
+        </div>
+
+        <div class="updates-notes-wrap" id="update-release-notes-wrap" hidden>
+          <div class="field-label" id="update-release-notes-title">Что нового в релизе</div>
+          <pre class="updates-notes" id="update-release-notes"></pre>
+        </div>
+
+        <label class="check-row">
+          <input type="checkbox" id="set-auto-check-updates" checked>
+          <span>Автоматически проверять обновления при запуске</span>
+        </label>
+
+        <div class="updates-progress-wrap" id="update-op-progress-wrap" hidden>
+          <div class="worker-info">
+            <span class="state-badge is-running">Обновление</span>
+            <span id="update-op-message">Выполняется...</span>
+          </div>
+          <div class="worker-progress-wrap">
+            <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+              <div class="progress-fill" id="update-op-progress-fill"></div>
+            </div>
+            <span class="progress-num" id="update-op-progress-num">0%</span>
+          </div>
+        </div>
+
+        <div class="updates-divider"></div>
+
+        <div class="updates-subblock">
+          <div class="updates-subblock-info">
+            <div class="data-dir-title-row">
+              <strong>Движок скачивания yt-dlp</strong>
+              <span class="state-badge" id="yt-dlp-version">не определена</span>
+            </div>
+            <div class="data-dir-current updates-path-box">
+              <span class="data-dir-current-label">Активный файл:</span>
+              <code id="yt-dlp-path" class="data-dir-path"></code>
+            </div>
+          </div>
+          <div class="toolbar-actions">
+            <button type="button" class="btn-secondary" id="btn-update-yt-dlp">Обновить yt-dlp</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="history-block">
+        <div class="section-toolbar">
+          <h2 class="section-title">История публикаций</h2>
+          <div class="toolbar-actions">
+            <input type="search" id="history-search" class="text-input search-input" placeholder="Поиск по названию или ID...">
+            <select id="history-filter" class="select-input">
+              <option value="all">Все статусы</option>
+              <option value="published">Опубликовано</option>
+              <option value="processing">Обработка</option>
+              <option value="moderation">Модерация</option>
+              <option value="rejected">Отклонено</option>
+              <option value="failed">Ошибки</option>
+              <option value="deleted">Удалено</option>
+            </select>
+            <button type="button" class="btn-secondary" id="btn-sync-rutube" title="Сверить статусы видео в истории и очереди с каналом RUTUBE">Сверить с RUTUBE</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Дата</th>
+                <th>Видео</th>
+                <th>Категория</th>
+                <th>Режим</th>
+                <th>Статус</th>
+                <th>Ссылки</th>
+              </tr>
+            </thead>
+            <tbody id="history-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast-region" id="toast-region" aria-live="polite"></div>
+
+  <script src="/static/app.js?v=8"></script>
+</body>
+</html>

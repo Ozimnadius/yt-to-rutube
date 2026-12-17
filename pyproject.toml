@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yt-to-rutube"
+dynamic = ["version"]
+description = "Локальный CLI-инструмент для переноса видео с YouTube на Rutube"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "httpx>=0.27.0",
+    "Pillow>=10.3.0",
+    "playwright>=1.45.0",
+    "pystray>=0.19.5",
+    "pywebview>=5.3",
+    "uvicorn>=0.30.0",
+    "yt-dlp[default]>=2026.12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pyinstaller>=6.10",
+    "pytest>=8.0.0",
+]
+build = [
+    "pyinstaller>=6.10",
+]
+
+[project.scripts]
+yt2rutube = "yt2rutube.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "yt2rutube.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+yt2rutube = ["static/*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

@@ -1,0 +1,15 @@
+.venv/
+.profile/
+tmp/
+logs/
+bin/
+config.json
+history.json
+queue.json
+playlists.json
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+dist/
+build/

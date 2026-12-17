@@ -1,0 +1,149 @@
+name: Сборка и публикация Windows-релиза
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Тег релиза (например v1.0.0; пусто - взять v<__version__>)"
+        required: false
+        default: ""
+        type: string
+      prerelease:
+        description: "Отметить как предварительный релиз (prerelease)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Сборка .exe установщика и публикация GitHub Release
+    runs-on: windows-latest
+    env:
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Получить исходный код
+        uses: actions/checkout@v4
+
+      - name: Настроить Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Установить зависимости тестирования и сборки
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pip install -e ".[dev,build]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Определить и проверить совпадение тега с __version__
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          GITHUB_REF_NAME_VAL: ${{ github.ref_name }}
+        run: |
+          $version = python -c "from pathlib import Path; import importlib.util; s = importlib.util.spec_from_file_location('br', 'packaging/build_release.py'); m = importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.read_package_version(Path('.')))"
+          if (-not $version) { throw "Не удалось прочитать версию пакета." }
+
+          if ($env:EVENT_NAME -eq "workflow_dispatch") {
+            $inputTag = "$($env:INPUT_RELEASE_TAG)".Trim()
+            $tag = if ($inputTag) { $inputTag } else { "v$version" }
+          } else {
+            $tag = "$($env:GITHUB_REF_NAME_VAL)".Trim()
+          }
+
+          python packaging/build_release.py --verify-tag "$tag"
+          if ($LASTEXITCODE -ne 0) { throw "Проверка тега завершилась ошибкой." }
+          $canonicalTag = "v$version"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$canonicalTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Проверить синтаксис app.js и прогнать тесты
+        shell: pwsh
+        run: |
+          node --check src/yt2rutube/static/app.js
+          if ($LASTEXITCODE -ne 0) { throw "Ошибка синтаксиса app.js." }
+          pytest -v
+          if ($LASTEXITCODE -ne 0) { throw "Тесты pytest не прошли." }
+
+      - name: Собрать PyInstaller, Inno Setup, portable zip и SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          python packaging/build_release.py --output-dir dist/release --extract-notes dist/release/release_notes.md
+          if ($LASTEXITCODE -ne 0) { throw "Сборка релиза завершилась ошибкой." }
+
+      - name: Проверить наличие всех 3 релизных артефактов
+        shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          $version = $env:REL_VERSION
+          $required = @(
+            "dist/release/yt-to-rutube-Setup-$version.exe",
+            "dist/release/yt-to-rutube-$version-win64-portable.zip",
+            "dist/release/SHA256SUMS.txt",
+            "dist/release/release_notes.md"
+          )
+          foreach ($file in $required) {
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
+              throw "Отсутствует обязательный файл релиза: $file"
+            }
+          }
+          Get-Item -Path $required | Format-Table Name, Length -AutoSize
+
+      - name: Опубликовать или обновить GitHub Release
+        shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.meta.outputs.version }}
+          REL_TAG: ${{ steps.meta.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          $version = $env:REL_VERSION
+          $tag = $env:REL_TAG
+          $title = "yt-to-rutube v$version"
+          $notes = "dist/release/release_notes.md"
+          $assets = @(
+            "dist/release/yt-to-rutube-Setup-$version.exe",
+            "dist/release/yt-to-rutube-$version-win64-portable.zip",
+            "dist/release/SHA256SUMS.txt"
+          )
+          $isPrerelease = ($env:EVENT_NAME -eq "workflow_dispatch") -and ($env:INPUT_PRERELEASE -eq "true")
+
+          $exists = $false
+          $PSNativeCommandUseErrorActionPreference = $false
+          gh release view "$tag" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            $exists = $true
+          }
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          if ($exists) {
+            $prereleaseFlag = if ($isPrerelease) { "--prerelease=true" } else { "--prerelease=false" }
+            $editArgs = @("release", "edit", $tag, "--title", $title, "--notes-file", $notes, $prereleaseFlag)
+            & gh @editArgs
+            if ($LASTEXITCODE -ne 0) { throw "Не удалось обновить метаданные GitHub Release $tag" }
+
+            & gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw "Не удалось загрузить артефакты в GitHub Release $tag" }
+          } else {
+            $createArgs = @("release", "create", $tag) + $assets + @("--title", $title, "--notes-file", $notes)
+            if ($env:EVENT_NAME -eq "workflow_dispatch") {
+              $createArgs += @("--target", $env:TARGET_SHA)
+            }
+            if ($isPrerelease) { $createArgs += "--prerelease" }
+            & gh @createArgs
+            if ($LASTEXITCODE -ne 0) { throw "Не удалось создать GitHub Release $tag" }
+          }
