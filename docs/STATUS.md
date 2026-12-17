@@ -4,13 +4,13 @@
 
 ## Где сейчас проект
 
-- **Версия:** `1.0.2` (исправлено переключение на вкладку «Настройки» в `app.js`).
+- **Версия:** `1.1.0` (встроенная облачная синхронизация базы через Яндекс Диск с OAuth 2.0 PKCE, DPAPI-хранением токенов и умным двусторонним слиянием).
 - **Репозиторий:** публичный GitHub `https://github.com/Ozimnadius/yt-to-rutube` (основная ветка `master`, лицензия MIT).
-- **Тесты:** 193 юнит- и интеграционных теста (`.\.venv\Scripts\pytest.exe -v`) и проверка синтаксиса фронтенда (`node --check src/yt2rutube/static/app.js`) - все зелёные.
+- **Тесты:** 215 юнит- и интеграционных тестов (`.\.venv\Scripts\pytest.exe -v`) и проверка синтаксиса фронтенда (`node --check src/yt2rutube/static/app.js`) - все зелёные.
 - **Хранение пользовательских данных:** `history.json`, `queue.json`, `playlists.json` и `config.json` находятся в `.gitignore` и не отслеживаются в публичном репозитории. В установленной версии Windows данные хранятся в `%LOCALAPPDATA%\yt-to-rutube\` либо в выбранной пользователем папке `data_dir` (облачный диск или отдельный приватный Git-репозиторий).
 - **Сборка и авторелиз:** настроены `PyInstaller (onedir)`, `Inno Setup 6` (`packaging/installer.iss`), единый скрипт сборки `packaging/build_release.py`, CI (`.github/workflows/ci.yml`) и авторелиз по тегу `v*.*.*` (`.github/workflows/release.yml`).
 
-## Текущий состав возможностей (`v1.0.2`)
+## Текущий состав возможностей (`v1.1.0`)
 
 1. **Нативное Windows-приложение и трей (`desktop.py`, `tray.py`, `autostart.py`):**
    - единый процесс с нативным окном `pywebview` (`Edge WebView2`), локальным сервером `uvicorn` и системным треем `pystray` (без Electron и Node.js);
@@ -22,7 +22,11 @@
 3. **Живые статусы и сверка с каналом (`rutube_api.py`, `history.py`, `queue_store.py`, `worker.py`):**
    - точная классификация статусов видео RUTUBE (`processing` с процентом перекодирования, `moderation`, `published`, `rejected`, `deleted`, `draft`);
    - карточки остаются в очереди до выхода в `published` (для сериалов - до включения режима «Сериал»), история сверяется с каналом в фоне и по кнопке «Сверить с RUTUBE».
-4. **Автономная упаковка и обновления (`updater.py`, `packaging/`, `.github/workflows/`):**
+4. **Встроенная облачная синхронизация через Яндекс Диск (`yandex_disk.py`, `worker.py`, `webapp.py`, `static/`):**
+   - авторизация по OAuth 2.0 PKCE (S256) с публичным `client_id` без `client_secret` и локальное шифрование токенов на Windows через Win32 DPAPI в `.profile/yandex_disk_auth.json`;
+   - работа строго с приватной папкой приложения `app:/` на Яндекс Диске, валидация доверенных HTTPS-доменов Яндекса на каждом шаге редиректа (до 5 шагов), лимит 20 МБ на файл и строгая передача `Authorization: OAuth` только на `cloud-api.yandex.net`;
+   - умное двустороннее слияние `history.json`, `queue.json` и `playlists.json` с журналом маркеров удаления `sync_tombstones.json` (очистка через 60 дней), фоновая синхронизация при запуске, раз в 5 минут, перед расписанием и после мутаций базы, а также управление из вкладки «Настройки» и компактной плашки в шапке.
+5. **Автономная упаковка и обновления (`updater.py`, `packaging/`, `.github/workflows/`):**
    - разделение `app_data_dir` и `data_dir` с безопасной миграцией папки базы без перезаписи файлов;
    - проверка стабильных релизов GitHub с проверкой `SHA256SUMS.txt` и тихим обновлением Inno Setup (`/VERYSILENT`), плюс отдельное атомарное обновление `yt-dlp.exe` с проверкой `SHA2-256SUMS`;
    - автоматическая сборка `yt-to-rutube-Setup-<version>.exe`, `yt-to-rutube-<version>-win64-portable.zip` и `SHA256SUMS.txt` в GitHub Actions.
