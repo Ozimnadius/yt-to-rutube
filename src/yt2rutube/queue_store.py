@@ -28,7 +28,7 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
         suffix=".tmp",
     )
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(payload, handle, ensure_ascii=False, indent=2)
             handle.write("\n")
         os.replace(tmp_name, path)
@@ -82,6 +82,7 @@ class PlaylistSubscription:
     category_override: str | None = None
     enabled: bool = True
     added_at: str = ""
+    updated_at: str = ""
 
 
 _VIDEO_FIELDS = {f.name for f in fields(QueueVideo)}
@@ -112,20 +113,45 @@ class QueueStore:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
 
-    def _load_items(self) -> list[QueueItem]:
+    def _load_payload(self) -> tuple[list[QueueItem], str | None]:
         if not self.path.is_file():
-            return []
+            return ([], None)
         raw = self.path.read_text(encoding="utf-8").strip()
         if not raw:
-            return []
+            return ([], None)
         data = json.loads(raw)
-        raw_list = data.get("items", []) if isinstance(data, dict) else data
+        order_updated_at: str | None = None
+        if isinstance(data, dict):
+            raw_list = data.get("items", [])
+            raw_order_ts = data.get("order_updated_at")
+            if isinstance(raw_order_ts, str) and raw_order_ts.strip():
+                order_updated_at = raw_order_ts.strip()
+        else:
+            raw_list = data
         if not isinstance(raw_list, list):
-            return []
-        return [_item_from_dict(it) for it in raw_list if isinstance(it, dict)]
+            return ([], order_updated_at)
+        return (
+            [_item_from_dict(it) for it in raw_list if isinstance(it, dict)],
+            order_updated_at,
+        )
 
-    def _save_items(self, items: list[QueueItem]) -> None:
-        payload = {"items": [asdict(it) for it in items]}
+    def _load_items(self) -> list[QueueItem]:
+        items, _order_ts = self._load_payload()
+        return items
+
+    def _save_items(
+        self,
+        items: list[QueueItem],
+        *,
+        order_updated_at: str | None = ...,  # type: ignore[assignment]
+    ) -> None:
+        if order_updated_at is ...:
+            _prev_items, effective_order_ts = self._load_payload()
+        else:
+            effective_order_ts = order_updated_at
+        payload: dict[str, Any] = {"items": [asdict(it) for it in items]}
+        if effective_order_ts:
+            payload["order_updated_at"] = effective_order_ts
         _atomic_write_json(self.path, payload)
 
     def list_items(self) -> list[QueueItem]:
@@ -189,6 +215,7 @@ class QueueStore:
     def reorder(self, ordered_ids: list[str]) -> list[QueueItem]:
         """Меняет порядок карточек очереди согласно переданному списку ID."""
         items = self._load_items()
+        old_pos = {it.id: idx for idx, it in enumerate(items)}
         by_id = {it.id: it for it in items}
         reordered: list[QueueItem] = []
         seen: set[str] = set()
@@ -199,7 +226,11 @@ class QueueStore:
         for it in items:
             if it.id not in seen:
                 reordered.append(it)
-        self._save_items(reordered)
+        now = _utc_now_iso()
+        for new_idx, it in enumerate(reordered):
+            if old_pos.get(it.id) != new_idx:
+                it.updated_at = now
+        self._save_items(reordered, order_updated_at=now)
         return reordered
 
     def update_item(
@@ -378,13 +409,15 @@ class PlaylistStore:
         if any(pl.playlist_url == clean_url for pl in existing):
             raise ValueError(f"Плейлист '{clean_url}' уже добавлен.")
 
+        now = _utc_now_iso()
         sub = PlaylistSubscription(
             id=_new_short_id(),
             playlist_url=clean_url,
             title=title.strip() or "Плейлист YouTube",
             category_override=category_override.strip() if category_override else None,
             enabled=True,
-            added_at=_utc_now_iso(),
+            added_at=now,
+            updated_at=now,
         )
         existing.append(sub)
         self._save_all(existing)
@@ -409,6 +442,7 @@ class PlaylistStore:
                     pl.category_override = (
                         str(category_override).strip() if category_override else None
                     )
+                pl.updated_at = _utc_now_iso()
                 self._save_all(playlists)
                 return pl
         raise KeyError(f"Плейлист '{playlist_id}' не найден.")

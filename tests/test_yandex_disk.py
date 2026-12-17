@@ -63,6 +63,7 @@ class _FakeYandexDiskServer:
         self.oversize_download: bool = False
         self.download_calls: int = 0
         self.upload_calls: int = 0
+        self.on_download_hook: Any = None
 
     def make_client(self) -> httpx.Client:
         return httpx.Client(
@@ -127,6 +128,8 @@ class _FakeYandexDiskServer:
                 )
             if name not in self.files:
                 return httpx.Response(404, text="not found")
+            if callable(self.on_download_hook):
+                self.on_download_hook(name)
             self.download_calls += 1
             return httpx.Response(200, content=self.files[name])
 
@@ -909,4 +912,369 @@ def test_sync_all_upload_redirects_401_refresh_and_stream_size_limit(
     res_stream = sync_client.sync_all(cfg, client=srv.make_client())
     assert res_stream.status == "error"
     assert not cfg.playlists_path.exists()
+
+
+def test_validate_yandex_url_rejects_leading_dot_backslash_and_bad_labels() -> None:
+    for bad in (
+        "https://.yandex.ru/file",
+        "https://evil.com\\a.yandex.net/file",
+        "https://evil.com\\.yandex.ru/file",
+        "https://bad_label.yandex.ru/file",
+        "https://-bad.yandex.ru/file",
+        "https://bad-.yandex.ru/file",
+    ):
+        with pytest.raises(YandexDiskError):
+            validate_yandex_url(bad)
+
+
+def test_sync_all_converges_to_noop_with_real_stores_crlf_and_different_key_orders(
+    tmp_path: Path,
+) -> None:
+    """Регрессия: CRLF/LF и разный порядок ключей JSON на двух ПК не вызывают ping-pong."""
+    from yt2rutube.history import HistoryEntry, HistoryStore
+    from yt2rutube.queue_store import QueueStore, QueueVideo
+
+    srv = _FakeYandexDiskServer()
+    pc1_cfg = load_config(root_dir=tmp_path / "pc1")
+    pc2_cfg = load_config(root_dir=tmp_path / "pc2")
+    tokens = YandexAuthTokens(
+        access_token="tok_valid_1",
+        refresh_token="ref_valid_1",
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        login="demo-user",
+    )
+    YandexTokenStore(pc1_cfg.profile_dir).save(tokens)
+    YandexTokenStore(pc2_cfg.profile_dir).save(tokens)
+
+    # 1. ПК1 записывает данные через реальные HistoryStore / QueueStore (плюс имитируем старый CRLF и обратный порядок ключей)
+    h1 = HistoryStore(pc1_cfg.history_path)
+    h1.record(
+        HistoryEntry(
+            youtube_id="yt_b",
+            youtube_url="https://youtu.be/yt_b",
+            title="Видео B",
+            category="Аниме",
+            status="published",
+            rutube_url="https://rutube.ru/video/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/",
+            uploaded_at="2026-12-17T08:00:00Z",
+        )
+    )
+    h1.record(
+        HistoryEntry(
+            youtube_id="yt_a",
+            youtube_url="https://youtu.be/yt_a",
+            title="Видео A",
+            category="Аниме",
+            status="published",
+            rutube_url="https://rutube.ru/video/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/",
+            uploaded_at="2026-12-17T08:05:00Z",
+        )
+    )
+    q1 = QueueStore(pc1_cfg.queue_path)
+    q1.add_single(
+        QueueVideo(
+            youtube_id="yt_q1",
+            youtube_url="https://youtu.be/yt_q1",
+            title="В очереди 1",
+            description="Описание",
+            category="Аниме",
+        )
+    )
+    # Проверяем, что реальные сторы сами пишут только LF (без CRLF)
+    assert b"\r\n" not in pc1_cfg.history_path.read_bytes()
+    assert b"\r\n" not in pc1_cfg.queue_path.read_bytes()
+
+    # Имитируем старый CRLF-файл с обратным порядком ключей на ПК1 и прямой порядок с CRLF на ПК2
+    pc1_raw_hist = pc1_cfg.history_path.read_text(encoding="utf-8").replace("\n", "\r\n")
+    pc1_cfg.history_path.write_bytes(pc1_raw_hist.encode("utf-8"))
+
+    pc2_hist_dict = json.loads(pc1_cfg.history_path.read_text(encoding="utf-8"))
+    pc2_sorted_crlf = (
+        json.dumps({"yt_a": pc2_hist_dict["yt_a"], "yt_b": pc2_hist_dict["yt_b"]}, ensure_ascii=False, indent=2)
+        + "\n"
+    ).replace("\n", "\r\n")
+    pc2_cfg.history_path.write_bytes(pc2_sorted_crlf.encode("utf-8"))
+
+    # Разный порядок ключей в локальных tombstones
+    (pc1_cfg.profile_dir / "yandex_tombstones.json").write_bytes(
+        (
+            json.dumps(
+                {"queue_deleted": {"z_del": "2026-12-17T09:00:00Z", "a_del": "2026-12-17T09:00:00Z"}, "playlists_deleted": {}},
+                indent=2,
+            )
+            + "\n"
+        )
+        .replace("\n", "\r\n")
+        .encode("utf-8")
+    )
+    (pc2_cfg.profile_dir / "yandex_tombstones.json").write_bytes(
+        (
+            json.dumps(
+                {"queue_deleted": {"a_del": "2026-12-17T09:00:00Z", "z_del": "2026-12-17T09:00:00Z"}, "playlists_deleted": {}},
+                indent=2,
+            )
+            + "\n"
+        ).encode("utf-8")
+    )
+
+    sync_client = YandexDiskSyncClient()
+    sync_client.sync_all(pc1_cfg, client=srv.make_client())
+    sync_client.sync_all(pc2_cfg, client=srv.make_client())
+    sync_client.sync_all(pc1_cfg, client=srv.make_client())
+
+    # Проверяем, что оба ПК нормализовались в LF и идентичные байты
+    assert b"\r\n" not in pc1_cfg.history_path.read_bytes()
+    assert b"\r\n" not in pc2_cfg.history_path.read_bytes()
+    assert pc1_cfg.history_path.read_bytes() == pc2_cfg.history_path.read_bytes()
+    assert list(json.loads(pc1_cfg.history_path.read_text(encoding="utf-8")).keys()) == ["yt_a", "yt_b"]
+
+    # Следующие прогоны на обоих ПК обязаны дать noop и строго 0 скачиваний/выгрузок!
+    dl_before, ul_before = srv.download_calls, srv.upload_calls
+    r_pc2 = sync_client.sync_all(pc2_cfg, client=srv.make_client())
+    r_pc1 = sync_client.sync_all(pc1_cfg, client=srv.make_client())
+    assert r_pc2.status == "noop"
+    assert r_pc1.status == "noop"
+    assert srv.download_calls == dl_before
+    assert srv.upload_calls == ul_before
+
+
+def test_sync_all_propagates_playlist_update_enabled_false_between_two_pcs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Регрессия: обновление подписки (enabled=False) через PlaylistStore.update_playlist доезжает на 2-й ПК."""
+    from yt2rutube import queue_store as qs_mod
+    from yt2rutube.queue_store import PlaylistStore
+
+    srv = _FakeYandexDiskServer()
+    pc1_cfg = load_config(root_dir=tmp_path / "pc1")
+    pc2_cfg = load_config(root_dir=tmp_path / "pc2")
+    tokens = YandexAuthTokens(
+        access_token="tok_valid_1",
+        refresh_token="ref_valid_1",
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        login="demo-user",
+    )
+    YandexTokenStore(pc1_cfg.profile_dir).save(tokens)
+    YandexTokenStore(pc2_cfg.profile_dir).save(tokens)
+
+    clock_val = {"iso": "2026-12-17T10:00:00Z"}
+    monkeypatch.setattr(qs_mod, "_utc_now_iso", lambda: clock_val["iso"])
+
+    p1 = PlaylistStore(pc1_cfg.playlists_path)
+    sub = p1.add_playlist("https://www.youtube.com/playlist?list=PL_SYNC_1", title="Мой плейлист")
+    assert sub.updated_at == "2026-12-17T10:00:00Z"
+
+    sync_client = YandexDiskSyncClient()
+    sync_client.sync_all(pc1_cfg, client=srv.make_client())
+    sync_client.sync_all(pc2_cfg, client=srv.make_client())
+
+    p2 = PlaylistStore(pc2_cfg.playlists_path)
+    assert p2.get_playlist(sub.id).enabled is True  # type: ignore[union-attr]
+
+    # ПК1 выключает подписку -> updated_at увеличивается -> ПК2 получает enabled=False
+    clock_val["iso"] = "2026-12-17T10:05:00Z"
+    updated = p1.update_playlist(sub.id, enabled=False)
+    assert updated.updated_at == "2026-12-17T10:05:00Z"
+
+    sync_client.sync_all(pc1_cfg, client=srv.make_client())
+    r2 = sync_client.sync_all(pc2_cfg, client=srv.make_client())
+    assert r2.status == "synced"
+    assert "playlists.json" in r2.pulled
+    assert p2.get_playlist(sub.id).enabled is False  # type: ignore[union-attr]
+
+    # Повторные прогоны -> noop (0 запросов)
+    dl_before, ul_before = srv.download_calls, srv.upload_calls
+    assert sync_client.sync_all(pc1_cfg, client=srv.make_client()).status == "noop"
+    assert sync_client.sync_all(pc2_cfg, client=srv.make_client()).status == "noop"
+    assert srv.download_calls == dl_before
+    assert srv.upload_calls == ul_before
+
+
+def test_sync_all_converges_queue_order_on_reorder_and_conflict_without_ping_pong(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Регрессия: reorder() доезжает на 2-й ПК, а конфликт [A,B] vs [B,A] сходится без ping-pong."""
+    from yt2rutube import queue_store as qs_mod
+    from yt2rutube.queue_store import QueueStore, QueueVideo
+
+    srv = _FakeYandexDiskServer()
+    pc1_cfg = load_config(root_dir=tmp_path / "pc1")
+    pc2_cfg = load_config(root_dir=tmp_path / "pc2")
+    tokens = YandexAuthTokens(
+        access_token="tok_valid_1",
+        refresh_token="ref_valid_1",
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        login="demo-user",
+    )
+    YandexTokenStore(pc1_cfg.profile_dir).save(tokens)
+    YandexTokenStore(pc2_cfg.profile_dir).save(tokens)
+
+    clock_val = {"iso": "2026-12-17T11:00:00Z"}
+    monkeypatch.setattr(qs_mod, "_utc_now_iso", lambda: clock_val["iso"])
+
+    q1 = QueueStore(pc1_cfg.queue_path)
+    it_a = q1.add_single(QueueVideo("vA", "https://youtu.be/vA", "A", "", "Аниме"))
+    it_b = q1.add_single(QueueVideo("vB", "https://youtu.be/vB", "B", "", "Аниме"))
+
+    sync_client = YandexDiskSyncClient()
+    sync_client.sync_all(pc1_cfg, client=srv.make_client())
+    sync_client.sync_all(pc2_cfg, client=srv.make_client())
+
+    # 1. ПК2 меняет порядок на [B, A] через reorder()
+    clock_val["iso"] = "2026-12-17T11:05:00Z"
+    q2 = QueueStore(pc2_cfg.queue_path)
+    q2.reorder([it_b.id, it_a.id])
+
+    sync_client.sync_all(pc2_cfg, client=srv.make_client())
+    sync_client.sync_all(pc1_cfg, client=srv.make_client())
+    assert [it.id for it in q1.list_items()] == [it_b.id, it_a.id]
+    assert [it.id for it in q2.list_items()] == [it_b.id, it_a.id]
+
+    dl_before, ul_before = srv.download_calls, srv.upload_calls
+    assert sync_client.sync_all(pc1_cfg, client=srv.make_client()).status == "noop"
+    assert sync_client.sync_all(pc2_cfg, client=srv.make_client()).status == "noop"
+    assert srv.download_calls == dl_before
+    assert srv.upload_calls == ul_before
+
+    # 2. Прямой конфликт [A, B] на ПК1 vs [B, A] на ПК2 при равном order_updated_at -> сходится без ping-pong
+    pc1_conflict = {
+        "items": [
+            {"id": "aaa", "kind": "single", "status": "pending", "created_at": "2026-12-17T12:00:00Z", "updated_at": "2026-12-17T12:00:00Z", "videos": []},
+            {"id": "bbb", "kind": "single", "status": "pending", "created_at": "2026-12-17T12:00:00Z", "updated_at": "2026-12-17T12:00:00Z", "videos": []},
+        ]
+    }
+    pc2_conflict = {
+        "items": [
+            {"id": "bbb", "kind": "single", "status": "pending", "created_at": "2026-12-17T12:00:00Z", "updated_at": "2026-12-17T12:00:00Z", "videos": []},
+            {"id": "aaa", "kind": "single", "status": "pending", "created_at": "2026-12-17T12:00:00Z", "updated_at": "2026-12-17T12:00:00Z", "videos": []},
+        ]
+    }
+    pc1_cfg.queue_path.write_text(json.dumps(pc1_conflict, indent=2) + "\n", encoding="utf-8")
+    pc2_cfg.queue_path.write_text(json.dumps(pc2_conflict, indent=2) + "\n", encoding="utf-8")
+
+    sync_client.sync_all(pc1_cfg, client=srv.make_client())
+    sync_client.sync_all(pc2_cfg, client=srv.make_client())
+    sync_client.sync_all(pc1_cfg, client=srv.make_client())
+
+    order_1 = [it["id"] for it in json.loads(pc1_cfg.queue_path.read_text(encoding="utf-8"))["items"]]
+    order_2 = [it["id"] for it in json.loads(pc2_cfg.queue_path.read_text(encoding="utf-8"))["items"]]
+    assert order_1 == order_2
+
+    dl_before, ul_before = srv.download_calls, srv.upload_calls
+    assert sync_client.sync_all(pc2_cfg, client=srv.make_client()).status == "noop"
+    assert sync_client.sync_all(pc1_cfg, client=srv.make_client()).status == "noop"
+    assert srv.download_calls == dl_before
+    assert srv.upload_calls == ul_before
+
+
+def test_sync_all_preserves_concurrent_local_webapp_edit_during_download(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Регрессия: правка queue.json во время HTTP-скачивания и прямо в момент слияния не затирается."""
+    srv = _FakeYandexDiskServer()
+    cfg = load_config(root_dir=tmp_path)
+    YandexTokenStore(cfg.profile_dir).save(
+        YandexAuthTokens(
+            access_token="tok_valid_1",
+            refresh_token="ref_valid_1",
+            expires_at=(datetime.now(timezone.utc) + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            login="demo-user",
+        )
+    )
+    cfg.queue_path.write_text(
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "q_initial",
+                        "kind": "single",
+                        "status": "pending",
+                        "created_at": "2026-12-17T08:00:00Z",
+                        "updated_at": "2026-12-17T08:00:00Z",
+                        "videos": [],
+                    }
+                ]
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    srv.files["queue.json"] = (
+        json.dumps(
+            {
+                "items": [
+                    {
+                        "id": "q_from_cloud",
+                        "kind": "single",
+                        "status": "pending",
+                        "created_at": "2026-12-17T09:00:00Z",
+                        "updated_at": "2026-12-17T09:00:00Z",
+                        "videos": [],
+                    }
+                ]
+            },
+            indent=2,
+        )
+        + "\n"
+    ).encode("utf-8")
+
+    # 1. Имитируем параллельное добавление карточки во время HTTP GET queue.json
+    injected_dl = {"done": False}
+
+    def _mutate_local_during_download(fname: str) -> None:
+        if fname == "queue.json" and not injected_dl["done"]:
+            injected_dl["done"] = True
+            cur = json.loads(cfg.queue_path.read_text(encoding="utf-8"))
+            cur["items"].append(
+                {
+                    "id": "q_concurrent_ui",
+                    "kind": "single",
+                    "status": "pending",
+                    "created_at": "2026-12-17T10:00:00Z",
+                    "updated_at": "2026-12-17T10:00:00Z",
+                    "videos": [],
+                }
+            )
+            cfg.queue_path.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+
+    srv.on_download_hook = _mutate_local_during_download
+
+    # 2. Дополнительно имитируем правку прямо МЕЖДУ чтением файла и атомарной записью (проверка retry-пересливания)
+    sync_client = YandexDiskSyncClient()
+    orig_merge = sync_client._merge_file_payload
+    injected_mid_merge = {"done": False}
+
+    def _merge_with_mid_edit(fname: str, local_p: Any, remote_p: Any, ts: Any) -> Any:
+        result = orig_merge(fname, local_p, remote_p, ts)
+        if fname == "queue.json" and remote_p is not None and not injected_mid_merge["done"]:
+            injected_mid_merge["done"] = True
+            cur = json.loads(cfg.queue_path.read_text(encoding="utf-8"))
+            cur["items"].append(
+                {
+                    "id": "q_concurrent_mid_merge",
+                    "kind": "single",
+                    "status": "pending",
+                    "created_at": "2026-12-17T10:05:00Z",
+                    "updated_at": "2026-12-17T10:05:00Z",
+                    "videos": [],
+                }
+            )
+            cfg.queue_path.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(sync_client, "_merge_file_payload", _merge_with_mid_edit)
+
+    res = sync_client.sync_all(cfg, client=srv.make_client())
+    assert res.status == "synced"
+
+    expected = {"q_initial", "q_from_cloud", "q_concurrent_ui", "q_concurrent_mid_merge"}
+    local_ids = {it["id"] for it in json.loads(cfg.queue_path.read_text(encoding="utf-8"))["items"]}
+    remote_ids = {it["id"] for it in json.loads(srv.files["queue.json"].decode("utf-8"))["items"]}
+    assert local_ids == expected
+    assert remote_ids == expected
+
 

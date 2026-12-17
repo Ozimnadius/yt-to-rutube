@@ -1351,5 +1351,107 @@ def test_worker_yandex_disk_background_loop_and_schedule_dedup(tmp_path: Path) -
     assert worker.tick_schedule() == "limit_reached"
 
 
+def test_worker_reload_data_dir_clears_yandex_sync_state(tmp_path: Path) -> None:
+    """Регрессия: при смене data_dir старый yandex_sync_state.json очищается."""
+    import json
+
+    cfg = load_config(root_dir=tmp_path)
+    state_file = cfg.profile_dir / "yandex_sync_state.json"
+    state_file.write_text(
+        json.dumps({"files": {"history.json": {"remote_md5": "old"}}, "last_synced_at": "2026-12-17T10:00:00Z"}),
+        encoding="utf-8",
+    )
+
+    worker = QueueWorker(
+        root_dir=cfg.root_dir,
+        git_puller=_noop_pull_ok,
+        git_pusher=_noop_git_ok,
+    )
+
+    # Повторное указание той же папки не сбрасывает кэш
+    worker.reload_data_dir(str(cfg.data_dir), copy_missing=False)
+    assert state_file.is_file()
+
+    # Смена на новую папку сбрасывает yandex_sync_state.json
+    new_dir = tmp_path / "external_data"
+    worker.reload_data_dir(str(new_dir), copy_missing=True)
+    assert not state_file.exists()
+
+
+def test_worker_disconnect_race_with_active_sync_does_not_resurrect_enabled_or_state(
+    tmp_path: Path,
+) -> None:
+    """Регрессия: disconnect_yandex_disk() во время активного sync_all() не даёт воскресить статус/кэш."""
+    import json
+    import threading
+    from yt2rutube.yandex_disk import YandexAuthTokens, YandexSyncResult, YandexTokenStore
+
+    cfg = load_config(root_dir=tmp_path)
+    YandexTokenStore(cfg.profile_dir).save(
+        YandexAuthTokens(
+            access_token="tok_race",
+            refresh_token="ref_race",
+            expires_at="2027-01-01T00:00:00Z",
+            login="demo-race",
+        )
+    )
+
+    sync_started = threading.Event()
+    allow_finish = threading.Event()
+
+    class SlowRaceYandexClient:
+        def load_sync_state(self, profile_dir: Path) -> dict[str, Any]:
+            state_file = Path(profile_dir) / "yandex_sync_state.json"
+            if not state_file.is_file():
+                return {"files": {}, "last_synced_at": None}
+            return json.loads(state_file.read_text(encoding="utf-8"))
+
+        def clear_sync_state(self, profile_dir: Path) -> None:
+            (Path(profile_dir) / "yandex_sync_state.json").unlink(missing_ok=True)
+
+        def sync_all(self, active_cfg: AppConfig, client: Any = None) -> YandexSyncResult:
+            sync_started.set()
+            assert allow_finish.wait(timeout=5.0)
+            # Симулируем, что сетевой цикл успел записать sync_state до своего завершения
+            (active_cfg.profile_dir / "yandex_sync_state.json").write_text(
+                json.dumps({"files": {}, "last_synced_at": "2026-12-17T12:00:00Z"}),
+                encoding="utf-8",
+            )
+            return YandexSyncResult(
+                status="synced",
+                pulled=[],
+                pushed=["history.json"],
+                login="demo-race",
+                synced_at="2026-12-17T12:00:00Z",
+                message="Синхронизировано",
+            )
+
+    worker = QueueWorker(
+        root_dir=cfg.root_dir,
+        git_puller=_noop_pull_ok,
+        git_pusher=_noop_git_ok,
+        yandex_sync_client=SlowRaceYandexClient(),
+    )
+
+    bg_thread = threading.Thread(target=worker.sync_yandex_disk_now, daemon=True)
+    bg_thread.start()
+    assert sync_started.wait(timeout=3.0)
+
+    # Во время активного sync_all() пользователь нажимает «Отключить»
+    disc = worker.disconnect_yandex_disk()
+    assert disc["disconnected"] is True
+
+    allow_finish.set()
+    bg_thread.join(timeout=3.0)
+    assert not bg_thread.is_alive()
+
+    # Статус должен остаться отключённым, а yandex_sync_state.json - удалённым!
+    assert worker.get_snapshot().cloud_sync_enabled is False
+    assert worker.get_snapshot().cloud_sync_status == "disabled"
+    assert worker.get_yandex_disk_status()["enabled"] is False
+    assert not (cfg.profile_dir / "yandex_sync_state.json").exists()
+
+
+
 
 

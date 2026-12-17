@@ -383,6 +383,7 @@ class QueueWorker:
         self._state_lock = threading.Lock()
         self._update_lock = threading.Lock()
         self._cloud_lock = threading.Lock()
+        self._cloud_auth_epoch: int = 0
         self._pkce_session: PkceSession | None = None
         self._cloud_last_result: YandexSyncResult | None = None
         self._last_update_check: UpdateCheckResult | None = None
@@ -746,6 +747,8 @@ class QueueWorker:
                 self._last_moderation_check_monotonic = 0.0
                 self._last_series_check_monotonic = 0.0
                 self._last_history_sync_monotonic = 0.0
+                if resolved_target != old_data_dir.resolve():
+                    self._yandex_client.clear_sync_state(new_cfg.profile_dir)
                 with self._cloud_lock:
                     self._last_cloud_sync_monotonic = 0.0
 
@@ -937,9 +940,39 @@ class QueueWorker:
         update_stores: bool = True,
     ) -> YandexSyncResult:
         """Выполняет синхронизацию с Яндекс Диском под уже удерживаемым _data_dir_lock."""
+        with self._cloud_lock:
+            start_epoch = self._cloud_auth_epoch
+
         res: YandexSyncResult = self._yandex_client.sync_all(cfg, client=client)
         now_mono = time.monotonic()
+
         with self._cloud_lock:
+            epoch_changed = self._cloud_auth_epoch != start_epoch
+        still_configured = YandexTokenStore(cfg.profile_dir).is_configured()
+        if epoch_changed or not still_configured:
+            if not still_configured:
+                self._yandex_client.clear_sync_state(cfg.profile_dir)
+            return YandexSyncResult(
+                status="disabled",
+                pulled=[],
+                pushed=[],
+                login=None,
+                synced_at=None,
+                message="Яндекс Диск отключён",
+            )
+
+        with self._cloud_lock:
+            if self._cloud_auth_epoch != start_epoch:
+                if not YandexTokenStore(cfg.profile_dir).is_configured():
+                    self._yandex_client.clear_sync_state(cfg.profile_dir)
+                return YandexSyncResult(
+                    status="disabled",
+                    pulled=[],
+                    pushed=[],
+                    login=None,
+                    synced_at=None,
+                    message="Яндекс Диск отключён",
+                )
             self._cloud_last_result = res
             self._last_cloud_sync_monotonic = now_mono
 
@@ -961,6 +994,26 @@ class QueueWorker:
                 cloud_sync_last_at=effective_last_at,
                 cloud_sync_message=res.message,
             )
+            # Повторная проверка после обновления снапшота на случай параллельного disconnect
+            with self._cloud_lock:
+                post_epoch_changed = self._cloud_auth_epoch != start_epoch
+            if post_epoch_changed and not YandexTokenStore(cfg.profile_dir).is_configured():
+                self._yandex_client.clear_sync_state(cfg.profile_dir)
+                self._update_snapshot(
+                    cloud_sync_enabled=False,
+                    cloud_sync_status="disabled",
+                    cloud_sync_login=None,
+                    cloud_sync_last_at=None,
+                    cloud_sync_message="",
+                )
+                return YandexSyncResult(
+                    status="disabled",
+                    pulled=[],
+                    pushed=[],
+                    login=None,
+                    synced_at=None,
+                    message="Яндекс Диск отключён",
+                )
 
         if res.pulled and update_stores:
             self.history = HistoryStore(cfg.history_path)
@@ -1013,6 +1066,7 @@ class QueueWorker:
             YandexTokenStore(cfg.profile_dir).save(tokens)
 
             with self._cloud_lock:
+                self._cloud_auth_epoch += 1
                 self._pkce_session = None
 
             sync_res = self._sync_yandex_locked(cfg, client=client, update_stores=True)
@@ -1082,12 +1136,13 @@ class QueueWorker:
     def disconnect_yandex_disk(self) -> dict[str, Any]:
         """Отключает Яндекс Диск на этом ПК, удаляя локальные токены и кэш md5 (файлы базы не трогает)."""
         cfg = load_config(self.root_dir)
-        YandexTokenStore(cfg.profile_dir).clear()
-        self._yandex_client.clear_sync_state(cfg.profile_dir)
         with self._cloud_lock:
+            self._cloud_auth_epoch += 1
             self._pkce_session = None
             self._cloud_last_result = None
             self._last_cloud_sync_monotonic = 0.0
+        YandexTokenStore(cfg.profile_dir).clear()
+        self._yandex_client.clear_sync_state(cfg.profile_dir)
         self._update_snapshot(
             cloud_sync_enabled=False,
             cloud_sync_status="disabled",

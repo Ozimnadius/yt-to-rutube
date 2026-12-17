@@ -6,7 +6,7 @@
 
 - **Версия:** `1.1.0` (встроенная облачная синхронизация базы через Яндекс Диск с OAuth 2.0 PKCE, DPAPI-хранением токенов и умным двусторонним слиянием).
 - **Репозиторий:** публичный GitHub `https://github.com/Ozimnadius/yt-to-rutube` (основная ветка `master`, лицензия MIT).
-- **Тесты:** 215 юнит- и интеграционных тестов (`.\.venv\Scripts\pytest.exe -v`) и проверка синтаксиса фронтенда (`node --check src/yt2rutube/static/app.js`) - все зелёные.
+- **Тесты:** 222 юнит- и интеграционных теста (`.\.venv\Scripts\pytest.exe -v`) и проверка синтаксиса фронтенда (`node --check src/yt2rutube/static/app.js`) - все зелёные.
 - **Хранение пользовательских данных:** `history.json`, `queue.json`, `playlists.json` и `config.json` находятся в `.gitignore` и не отслеживаются в публичном репозитории. В установленной версии Windows данные хранятся в `%LOCALAPPDATA%\yt-to-rutube\` либо в выбранной пользователем папке `data_dir` (облачный диск или отдельный приватный Git-репозиторий).
 - **Сборка и авторелиз:** настроены `PyInstaller (onedir)`, `Inno Setup 6` (`packaging/installer.iss`), единый скрипт сборки `packaging/build_release.py`, CI (`.github/workflows/ci.yml`) и авторелиз по тегу `v*.*.*` (`.github/workflows/release.yml`).
 

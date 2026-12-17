@@ -331,7 +331,7 @@ def save_config_overrides(
             suffix=".tmp",
         )
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                 json.dump(merged, handle, ensure_ascii=False, indent=2)
                 handle.write("\n")
             os.replace(tmp_name, config_file)

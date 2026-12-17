@@ -13,6 +13,7 @@ import re
 import secrets
 import sys
 import tempfile
+import threading
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -47,6 +48,7 @@ TRANSFER_TIMEOUT_SEC = 60.0
 DEFAULT_TOMBSTONE_MAX_AGE_DAYS = 60
 
 _CLIENT_ID_RE = re.compile(r"^[0-9a-fA-F]{16,64}$")
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
 _TRUSTED_YANDEX_DOMAINS = ("yandex.ru", "yandex.net", "yandex.com")
 _DISK_API_HOST = "cloud-api.yandex.net"
@@ -236,7 +238,16 @@ def validate_yandex_client_id(raw: str) -> str:
 
 def _is_trusted_yandex_host(hostname: str) -> bool:
     host = (hostname or "").lower()
-    if not host or host.endswith(".") or ".." in host:
+    if (
+        not host
+        or host.startswith(".")
+        or host.endswith(".")
+        or ".." in host
+        or "\\" in host
+    ):
+        return False
+    labels = host.split(".")
+    if not all(label and _DNS_LABEL_RE.fullmatch(label) for label in labels):
         return False
     for domain in _TRUSTED_YANDEX_DOMAINS:
         if host == domain or host.endswith(f".{domain}"):
@@ -253,8 +264,8 @@ def validate_yandex_url(url: str) -> str:
     clean = url.strip(" ")
     if not clean:
         raise YandexDiskError("Пустая ссылка Яндекс Диска.")
-    if any(ch.isspace() for ch in clean):
-        raise YandexDiskError("Ссылка Яндекс Диска содержит недопустимые пробелы.")
+    if any(ch.isspace() for ch in clean) or "\\" in clean:
+        raise YandexDiskError("Ссылка Яндекс Диска содержит недопустимые символы.")
 
     try:
         parsed = urlparse(clean)
@@ -776,7 +787,8 @@ def merge_tombstones(
             prev = combined.get(obj_id)
             if prev is None or _compare_iso(ts, prev) > 0:
                 combined[obj_id] = ts
-        merged[section] = _prune_tombstone_map(combined, max_age_days=max_age_days, now=ref_now)
+        pruned = _prune_tombstone_map(combined, max_age_days=max_age_days, now=ref_now)
+        merged[section] = {k: pruned[k] for k in sorted(pruned.keys())}
     return merged
 
 
@@ -837,6 +849,13 @@ class TombstoneStore:
         return self.save(data)
 
 
+def _canonical_tie_key(obj: Any) -> tuple[str, str]:
+    return (
+        json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+        json.dumps(obj, ensure_ascii=False, sort_keys=False, separators=(",", ":")),
+    )
+
+
 def _pick_history_entry(local_entry: dict[str, Any], remote_entry: dict[str, Any]) -> dict[str, Any]:
     cmp_time = _compare_iso(local_entry.get("uploaded_at"), remote_entry.get("uploaded_at"))
     if cmp_time > 0:
@@ -859,6 +878,11 @@ def _pick_history_entry(local_entry: dict[str, Any], remote_entry: dict[str, Any
         1 if remote_entry.get("playlist_url") else 0
     )
     if remote_score > local_score:
+        return copy.deepcopy(remote_entry)
+    if local_score > remote_score:
+        return copy.deepcopy(local_entry)
+    # Детерминированный коммутативный выбор при полном равенстве
+    if _canonical_tie_key(remote_entry) < _canonical_tie_key(local_entry):
         return copy.deepcopy(remote_entry)
     return copy.deepcopy(local_entry)
 
@@ -899,15 +923,13 @@ def merge_history_payloads(
     remote_map = _extract_history_dict(remote_data)
 
     merged: dict[str, dict[str, Any]] = {}
-    for yt_id, entry in local_map.items():
-        if yt_id in remote_map:
-            merged[yt_id] = _pick_history_entry(entry, remote_map[yt_id])
+    for yt_id in sorted(set(local_map.keys()) | set(remote_map.keys())):
+        if yt_id in local_map and yt_id in remote_map:
+            merged[yt_id] = _pick_history_entry(local_map[yt_id], remote_map[yt_id])
+        elif yt_id in local_map:
+            merged[yt_id] = copy.deepcopy(local_map[yt_id])
         else:
-            merged[yt_id] = copy.deepcopy(entry)
-
-    for yt_id, entry in remote_map.items():
-        if yt_id not in merged:
-            merged[yt_id] = copy.deepcopy(entry)
+            merged[yt_id] = copy.deepcopy(remote_map[yt_id])
 
     return merged
 
@@ -948,7 +970,13 @@ def _pick_queue_item(local_item: dict[str, Any], remote_item: dict[str, Any]) ->
     if cmp_time < 0:
         return copy.deepcopy(remote_item)
 
-    if _queue_item_progress_score(remote_item) > _queue_item_progress_score(local_item):
+    local_score = _queue_item_progress_score(local_item)
+    remote_score = _queue_item_progress_score(remote_item)
+    if remote_score > local_score:
+        return copy.deepcopy(remote_item)
+    if local_score > remote_score:
+        return copy.deepcopy(local_item)
+    if _canonical_tie_key(remote_item) < _canonical_tie_key(local_item):
         return copy.deepcopy(remote_item)
     return copy.deepcopy(local_item)
 
@@ -962,15 +990,71 @@ def _is_queue_item_deleted(item: dict[str, Any], queue_deleted: dict[str, str]) 
     return _compare_iso(del_ts, item_ts) >= 0
 
 
+def _merge_ordered_ids(
+    local_order: list[str],
+    remote_order: list[str],
+    *,
+    local_order_ts: str = "",
+    remote_order_ts: str = "",
+) -> list[str]:
+    """Детерминированно и коммутативно объединяет два списка ID (с приоритетом более свежего reorder)."""
+    cmp_order = _compare_iso(local_order_ts, remote_order_ts)
+    if cmp_order > 0:
+        primary, secondary = local_order, remote_order
+    elif cmp_order < 0:
+        primary, secondary = remote_order, local_order
+    elif not local_order:
+        primary, secondary = remote_order, local_order
+    elif not remote_order:
+        primary, secondary = local_order, remote_order
+    elif tuple(remote_order) < tuple(local_order):
+        primary, secondary = remote_order, local_order
+    else:
+        primary, secondary = local_order, remote_order
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for obj_id in primary:
+        if obj_id not in seen:
+            seen.add(obj_id)
+            ordered.append(obj_id)
+    for obj_id in secondary:
+        if obj_id not in seen:
+            seen.add(obj_id)
+            ordered.append(obj_id)
+    return ordered
+
+
 def merge_queue_payloads(
     local_data: dict[str, Any] | list[Any] | None,
     remote_data: dict[str, Any] | list[Any] | None,
     queue_deleted: dict[str, str] | None = None,
-) -> dict[str, list[dict[str, Any]]]:
-    """Чистое двустороннее слияние queue.json с учётом tombstones и сохранением порядка."""
+) -> dict[str, Any]:
+    """Чистое двустороннее слияние queue.json с учётом tombstones и детерминированным порядком."""
     tombstones = _normalize_tombstone_map(queue_deleted)
     local_items = _extract_items_list(local_data, "items")
     remote_items = _extract_items_list(remote_data, "items")
+
+    local_order_ts = (
+        str(local_data.get("order_updated_at") or "").strip()
+        if isinstance(local_data, dict)
+        else ""
+    )
+    remote_order_ts = (
+        str(remote_data.get("order_updated_at") or "").strip()
+        if isinstance(remote_data, dict)
+        else ""
+    )
+
+    local_by_id: dict[str, dict[str, Any]] = {}
+    local_order: list[str] = []
+    for item in local_items:
+        item_id = str(item.get("id") or "").strip()
+        if not item_id or _is_queue_item_deleted(item, tombstones):
+            continue
+        if item_id not in local_by_id:
+            local_order.append(item_id)
+        local_by_id[item_id] = item
 
     remote_by_id: dict[str, dict[str, Any]] = {}
     remote_order: list[str] = []
@@ -982,24 +1066,27 @@ def merge_queue_payloads(
             remote_order.append(item_id)
         remote_by_id[item_id] = item
 
-    merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for item in local_items:
-        item_id = str(item.get("id") or "").strip()
-        if not item_id or item_id in seen or _is_queue_item_deleted(item, tombstones):
-            continue
-        seen.add(item_id)
-        if item_id in remote_by_id:
-            merged.append(_pick_queue_item(item, remote_by_id[item_id]))
-        else:
-            merged.append(copy.deepcopy(item))
+    final_order = _merge_ordered_ids(
+        local_order,
+        remote_order,
+        local_order_ts=local_order_ts,
+        remote_order_ts=remote_order_ts,
+    )
 
-    for item_id in remote_order:
-        if item_id not in seen:
-            seen.add(item_id)
+    merged: list[dict[str, Any]] = []
+    for item_id in final_order:
+        if item_id in local_by_id and item_id in remote_by_id:
+            merged.append(_pick_queue_item(local_by_id[item_id], remote_by_id[item_id]))
+        elif item_id in local_by_id:
+            merged.append(copy.deepcopy(local_by_id[item_id]))
+        else:
             merged.append(copy.deepcopy(remote_by_id[item_id]))
 
-    return {"items": merged}
+    result: dict[str, Any] = {"items": merged}
+    chosen_order_ts = _max_iso(local_order_ts, remote_order_ts)
+    if chosen_order_ts:
+        result["order_updated_at"] = chosen_order_ts
+    return result
 
 
 def _playlist_freshness_ts(pl: dict[str, Any]) -> str:
@@ -1024,7 +1111,12 @@ def _is_playlist_deleted(pl: dict[str, Any], playlists_deleted: dict[str, str]) 
 def _pick_playlist_item(local_pl: dict[str, Any], remote_pl: dict[str, Any]) -> dict[str, Any]:
     local_ts = _playlist_freshness_ts(local_pl)
     remote_ts = _playlist_freshness_ts(remote_pl)
-    if _compare_iso(remote_ts, local_ts) > 0:
+    cmp_ts = _compare_iso(remote_ts, local_ts)
+    if cmp_ts > 0:
+        winner, fallback = copy.deepcopy(remote_pl), local_pl
+    elif cmp_ts < 0:
+        winner, fallback = copy.deepcopy(local_pl), remote_pl
+    elif _canonical_tie_key(remote_pl) < _canonical_tie_key(local_pl):
         winner, fallback = copy.deepcopy(remote_pl), local_pl
     else:
         winner, fallback = copy.deepcopy(local_pl), remote_pl
@@ -1050,6 +1142,16 @@ def merge_playlists_payloads(
     local_list = _extract_items_list(local_data, "playlists")
     remote_list = _extract_items_list(remote_data, "playlists")
 
+    local_by_id: dict[str, dict[str, Any]] = {}
+    local_order: list[str] = []
+    for pl in local_list:
+        pl_id = str(pl.get("id") or "").strip()
+        if not pl_id or _is_playlist_deleted(pl, tombstones):
+            continue
+        if pl_id not in local_by_id:
+            local_order.append(pl_id)
+        local_by_id[pl_id] = pl
+
     remote_by_id: dict[str, dict[str, Any]] = {}
     remote_order: list[str] = []
     for pl in remote_list:
@@ -1060,21 +1162,14 @@ def merge_playlists_payloads(
             remote_order.append(pl_id)
         remote_by_id[pl_id] = pl
 
+    final_order = _merge_ordered_ids(local_order, remote_order)
     merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for pl in local_list:
-        pl_id = str(pl.get("id") or "").strip()
-        if not pl_id or pl_id in seen or _is_playlist_deleted(pl, tombstones):
-            continue
-        seen.add(pl_id)
-        if pl_id in remote_by_id:
-            merged.append(_pick_playlist_item(pl, remote_by_id[pl_id]))
+    for pl_id in final_order:
+        if pl_id in local_by_id and pl_id in remote_by_id:
+            merged.append(_pick_playlist_item(local_by_id[pl_id], remote_by_id[pl_id]))
+        elif pl_id in local_by_id:
+            merged.append(copy.deepcopy(local_by_id[pl_id]))
         else:
-            merged.append(copy.deepcopy(pl))
-
-    for pl_id in remote_order:
-        if pl_id not in seen:
-            seen.add(pl_id)
             merged.append(copy.deepcopy(remote_by_id[pl_id]))
 
     return {"playlists": merged}
@@ -1199,6 +1294,9 @@ def _read_local_json_safe(path: Path) -> Any:
 
 class YandexDiskSyncClient:
     """Клиент двусторонней синхронизации базы канала с папкой приложения app:/ на Яндекс Диске."""
+
+    def __init__(self) -> None:
+        self._local_io_lock = threading.Lock()
 
     @staticmethod
     def sync_state_path(profile_dir: Path) -> Path:
@@ -1519,14 +1617,16 @@ class YandexDiskSyncClient:
             tombstones_pulled = False
             tombstones_pushed = False
 
-            # Шаг 4: синхронизация sync_tombstones.json
+            # Шаг 4: синхронизация sync_tombstones.json (с канонической нормализацией байтов)
             tombstone_store = TombstoneStore(config.profile_dir)
             local_ts = tombstone_store.load()
             local_ts_exists = tombstone_store.path.is_file()
-            local_ts_md5 = _md5_file(tombstone_store.path) if local_ts_exists else None
+            local_ts_bytes = tombstone_store.path.read_bytes() if local_ts_exists else None
+            local_ts_md5 = _md5_bytes(local_ts_bytes) if local_ts_bytes is not None else None
             remote_ts_info = remote_items.get(TOMBSTONES_FILENAME)
             remote_ts_md5 = remote_ts_info.get("md5") if remote_ts_info else None
             prev_ts_remote_md5 = (prev_files.get(TOMBSTONES_FILENAME) or {}).get("remote_md5")
+            remote_ts_parsed: dict[str, Any] | None = None
 
             ts_error = False
             if remote_ts_info is not None and (
@@ -1546,12 +1646,25 @@ class YandexDiskSyncClient:
                             TOMBSTONES_FILENAME, parsed_remote_ts
                         ):
                             raise ValueError("Неверная структура JSON в sync_tombstones.json")
-                        merged_ts = merge_tombstones(local_ts, parsed_remote_ts)
-                        if merged_ts != local_ts or not local_ts_exists:
-                            local_ts = tombstone_store.save(merged_ts)
-                            local_ts_exists = True
-                            local_ts_md5 = _md5_file(tombstone_store.path)
-                            tombstones_pulled = True
+                        remote_ts_parsed = parsed_remote_ts
+                        with self._local_io_lock:
+                            fresh_local_ts = tombstone_store.load()
+                            fresh_ts_exists = tombstone_store.path.is_file()
+                            fresh_ts_bytes = (
+                                tombstone_store.path.read_bytes() if fresh_ts_exists else None
+                            )
+                            merged_ts = merge_tombstones(fresh_local_ts, parsed_remote_ts)
+                            merged_ts_bytes = _serialize_json_bytes(merged_ts)
+                            if (not fresh_ts_exists) or (merged_ts_bytes != fresh_ts_bytes):
+                                _atomic_write_bytes(tombstone_store.path, merged_ts_bytes)
+                                local_ts = merged_ts
+                                local_ts_exists = True
+                                local_ts_bytes = merged_ts_bytes
+                                local_ts_md5 = _md5_bytes(merged_ts_bytes)
+                                if (not fresh_ts_exists) or (merged_ts != fresh_local_ts):
+                                    tombstones_pulled = True
+                            else:
+                                local_ts = merged_ts
                     except YandexDiskAuthError as exc:
                         return YandexSyncResult(
                             status="auth_required",
@@ -1570,20 +1683,39 @@ class YandexDiskSyncClient:
                         errors.append(f"{TOMBSTONES_FILENAME}: {exc}")
                         ts_error = True
 
+            # Нормализуем локальный yandex_tombstones.json перед выгрузкой (CRLF -> LF, сортировка ключей)
+            if not ts_error and local_ts_exists and local_ts_md5 != remote_ts_md5:
+                with self._local_io_lock:
+                    fresh_local_ts = tombstone_store.load()
+                    fresh_ts_bytes = (
+                        tombstone_store.path.read_bytes()
+                        if tombstone_store.path.is_file()
+                        else None
+                    )
+                    canonical_ts = merge_tombstones(fresh_local_ts, remote_ts_parsed)
+                    canonical_ts_bytes = _serialize_json_bytes(canonical_ts)
+                    if fresh_ts_bytes != canonical_ts_bytes:
+                        _atomic_write_bytes(tombstone_store.path, canonical_ts_bytes)
+                    local_ts = canonical_ts
+                    local_ts_bytes = canonical_ts_bytes
+                    local_ts_md5 = _md5_bytes(canonical_ts_bytes)
+
             has_any_tombstones = bool(
                 local_ts["queue_deleted"] or local_ts["playlists_deleted"]
             )
             if not ts_error and local_ts_exists and local_ts_md5 != remote_ts_md5:
                 if has_any_tombstones or remote_ts_info is not None:
                     try:
-                        payload_ts = tombstone_store.path.read_bytes()
+                        payload_ts = local_ts_bytes or tombstone_store.path.read_bytes()
                         self._upload_app_file(
                             http_client,
                             tokens.access_token,
                             TOMBSTONES_FILENAME,
                             payload_ts,
                         )
-                        remote_ts_md5 = _md5_bytes(payload_ts)
+                        uploaded_ts_md5 = _md5_bytes(payload_ts)
+                        remote_ts_md5 = uploaded_ts_md5
+                        local_ts_md5 = uploaded_ts_md5
                         tombstones_pushed = True
                     except YandexDiskAuthError as exc:
                         return YandexSyncResult(
@@ -1667,49 +1799,41 @@ class YandexDiskSyncClient:
 
                     if not file_failed:
                         try:
-                            local_parsed = _read_local_json_safe(local_path) if local_exists else None
+                            merged_md5, sem_changed = self._merge_and_write_local(
+                                local_path=local_path,
+                                filename=filename,
+                                remote_parsed=remote_parsed,
+                                tombstone_store=tombstone_store,
+                                remote_ts_parsed=remote_ts_parsed,
+                            )
+                            local_exists = True
+                            local_md5 = merged_md5
+                            if sem_changed:
+                                pulled.append(filename)
                         except (OSError, ValueError) as exc:
                             logger.warning(
-                                "Локальный файл %s не удалось прочитать перед слиянием: %s",
+                                "Локальный файл %s не удалось объединить с облачной копией: %s",
                                 filename,
                                 exc,
                             )
                             errors.append(f"{filename}: ошибка чтения локального файла ({exc})")
                             file_failed = True
-
-                    if not file_failed:
-                        merged = self._merge_file_payload(
-                            filename,
-                            local_parsed,
-                            remote_parsed,
-                            local_ts,
-                        )
-                        merged_bytes = _serialize_json_bytes(merged)
-                        merged_md5 = _md5_bytes(merged_bytes)
-                        changed_locally = (not local_exists) or (merged != local_parsed)
-                        if changed_locally:
-                            _atomic_write_bytes(local_path, merged_bytes)
-                            local_exists = True
-                            local_md5 = merged_md5
-                            pulled.append(filename)
-                elif need_tombstone_apply and local_exists:
-                    # Применяем свежеподтянутые tombstones к локальному файлу
+                elif local_exists:
+                    # Нормализуем локальный файл (CRLF -> LF, порядок ключей, свежие tombstones) перед выгрузкой
                     try:
-                        local_parsed = _read_local_json_safe(local_path)
-                        merged = self._merge_file_payload(
-                            filename,
-                            local_parsed,
-                            None,
-                            local_ts,
+                        merged_md5, sem_changed = self._merge_and_write_local(
+                            local_path=local_path,
+                            filename=filename,
+                            remote_parsed=None,
+                            tombstone_store=tombstone_store,
+                            remote_ts_parsed=remote_ts_parsed,
                         )
-                        if merged != local_parsed:
-                            merged_bytes = _serialize_json_bytes(merged)
-                            _atomic_write_bytes(local_path, merged_bytes)
-                            local_md5 = _md5_bytes(merged_bytes)
+                        local_md5 = merged_md5
+                        if need_tombstone_apply and sem_changed:
                             pulled.append(filename)
                     except (OSError, ValueError) as exc:
                         logger.warning(
-                            "Не удалось применить маркеры удаления к локальному %s: %s",
+                            "Не удалось нормализовать локальный %s перед синхронизацией: %s",
                             filename,
                             exc,
                         )
@@ -1719,15 +1843,16 @@ class YandexDiskSyncClient:
                 # Выгрузка на Диск, если локальный файл есть и его md5 отличается от облачного
                 if not file_failed and local_exists and local_md5 != remote_md5:
                     try:
-                        local_bytes = local_path.read_bytes()
+                        upload_bytes = local_path.read_bytes()
                         self._upload_app_file(
                             http_client,
                             tokens.access_token,
                             filename,
-                            local_bytes,
+                            upload_bytes,
                         )
-                        remote_md5 = _md5_bytes(local_bytes)
-                        local_md5 = remote_md5
+                        uploaded_md5 = _md5_bytes(upload_bytes)
+                        remote_md5 = uploaded_md5
+                        local_md5 = uploaded_md5
                         pushed.append(filename)
                     except YandexDiskAuthError as exc:
                         return YandexSyncResult(
@@ -1793,6 +1918,52 @@ class YandexDiskSyncClient:
                 synced_at=now_iso,
                 message="База уже актуальна",
             )
+
+    def _merge_and_write_local(
+        self,
+        *,
+        local_path: Path,
+        filename: str,
+        remote_parsed: Any,
+        tombstone_store: TombstoneStore,
+        remote_ts_parsed: dict[str, Any] | None,
+    ) -> tuple[str, bool]:
+        """Атомарно сливает и нормализует локальный файл с защитой от параллельных правок UI."""
+        with self._local_io_lock:
+            for _attempt in range(3):
+                fresh_exists = local_path.is_file()
+                fresh_bytes = local_path.read_bytes() if fresh_exists else None
+                fresh_md5 = _md5_bytes(fresh_bytes) if fresh_bytes is not None else None
+                if fresh_bytes is not None:
+                    text = fresh_bytes.decode("utf-8").strip()
+                    fresh_parsed = json.loads(text) if text else {}
+                else:
+                    fresh_parsed = None
+
+                active_ts = merge_tombstones(tombstone_store.load(), remote_ts_parsed)
+                merged = self._merge_file_payload(
+                    filename,
+                    fresh_parsed,
+                    remote_parsed,
+                    active_ts,
+                )
+                merged_bytes = _serialize_json_bytes(merged)
+                merged_md5 = _md5_bytes(merged_bytes)
+                sem_changed = (not fresh_exists) or (merged != fresh_parsed)
+                bytes_changed = (not fresh_exists) or (merged_bytes != fresh_bytes)
+
+                # Если файл изменился параллельной правкой (например, из webapp.py) во время слияния - пересливаем!
+                current_md5 = _md5_file(local_path) if local_path.is_file() else None
+                if current_md5 != fresh_md5 and _attempt < 2:
+                    continue
+
+                if bytes_changed:
+                    _atomic_write_bytes(local_path, merged_bytes)
+                return (merged_md5, sem_changed)
+
+            # Фолбэк недостижим, но гарантирует явный возврат
+            final_bytes = local_path.read_bytes()
+            return (_md5_bytes(final_bytes), False)
 
     @staticmethod
     def _merge_file_payload(

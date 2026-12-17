@@ -77,8 +77,9 @@ class HistoryStore:
             suffix=".tmp",
         )
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(data, handle, ensure_ascii=False, indent=2)
+            ordered = {k: data[k] for k in sorted(data.keys())}
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(ordered, handle, ensure_ascii=False, indent=2)
                 handle.write("\n")
             os.replace(tmp_name, self.path)
         except Exception:
