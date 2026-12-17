@@ -1530,7 +1530,7 @@ function bindActions() {
   const updatePill = $("update-pill");
   if (updatePill) {
     updatePill.addEventListener("click", () => {
-      switchToTab("history");
+      switchToTab("settings");
       const card = $("updates-card");
       if (card && typeof card.scrollIntoView === "function") {
         card.scrollIntoView({ behavior: "smooth", block: "start" });

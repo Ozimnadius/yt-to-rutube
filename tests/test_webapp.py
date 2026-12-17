@@ -294,8 +294,8 @@ def test_webapp_upload_engine_setting_validation_and_ui_controls(tmp_path: Path)
     index_html = client.get("/").text
     assert 'id="set-upload-engine"' in index_html
     assert "Движок загрузки RUTUBE" in index_html
-    assert "/static/app.js?v=8" in index_html
-    assert "/static/styles.css?v=8" in index_html
+    assert "/static/styles.css?v=9" in index_html
+    assert "/static/app.js?v=9" in index_html
     assert 'id="btn-sync-rutube"' in index_html
     assert 'value="processing"' in index_html
     assert 'value="moderation"' in index_html
@@ -970,6 +970,32 @@ def test_worker_stop_unblocks_sse_subscribers_immediately(tmp_path: Path) -> Non
             pass
     elapsed = time.monotonic() - t0
     assert elapsed < 3.0, f"SSE-поток закрывался слишком долго: {elapsed:.2f} с"
+
+
+def test_webapp_hidden_css_rule_and_separate_settings_tab(tmp_path: Path) -> None:
+    """Регрессия: правило [hidden] не перебивается flex-классами, а Настройки вынесены в отдельную вкладку."""
+    client, _worker = _make_client(tmp_path)
+
+    css = client.get("/static/styles.css").text
+    assert "[hidden]" in css
+    assert "display: none !important;" in css
+
+    html = client.get("/").text
+    assert 'data-tab="history"' in html
+    assert 'data-tab="settings"' in html
+    assert 'id="panel-history"' in html
+    assert 'id="panel-settings"' in html
+
+    # Карточки синхронизации базы и обновлений находятся внутри отдельной вкладки Настройки,
+    # а выбор папки базы идёт первой карточкой для быстрого доступа к облачным дискам.
+    settings_start = html.index('id="panel-settings"')
+    data_dir_pos = html.index('id="data-dir-card"')
+    updates_pos = html.index('id="updates-card"')
+    assert settings_start < data_dir_pos < updates_pos
+
+    js = client.get("/static/app.js").text
+    assert 'switchToTab("settings")' in js
+
 
 
 

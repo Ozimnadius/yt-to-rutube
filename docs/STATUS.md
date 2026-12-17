@@ -4,13 +4,13 @@
 
 ## Где сейчас проект
 
-- **Версия:** `1.0.0` (подготовлен первый публичный релиз).
+- **Версия:** `1.0.1` (исправлен CSS-баг `[hidden]` и вынесена отдельная вкладка «Настройки»).
 - **Репозиторий:** публичный GitHub `https://github.com/Ozimnadius/yt-to-rutube` (основная ветка `master`, лицензия MIT).
-- **Тесты:** 192 юнит- и интеграционных теста (`.\.venv\Scripts\pytest.exe -v`) и проверка синтаксиса фронтенда (`node --check src/yt2rutube/static/app.js`) - все зелёные.
+- **Тесты:** 193 юнит- и интеграционных теста (`.\.venv\Scripts\pytest.exe -v`) и проверка синтаксиса фронтенда (`node --check src/yt2rutube/static/app.js`) - все зелёные.
 - **Хранение пользовательских данных:** `history.json`, `queue.json`, `playlists.json` и `config.json` находятся в `.gitignore` и не отслеживаются в публичном репозитории. В установленной версии Windows данные хранятся в `%LOCALAPPDATA%\yt-to-rutube\` либо в выбранной пользователем папке `data_dir` (облачный диск или отдельный приватный Git-репозиторий).
 - **Сборка и авторелиз:** настроены `PyInstaller (onedir)`, `Inno Setup 6` (`packaging/installer.iss`), единый скрипт сборки `packaging/build_release.py`, CI (`.github/workflows/ci.yml`) и авторелиз по тегу `v*.*.*` (`.github/workflows/release.yml`).
 
-## Текущий состав возможностей (`v1.0.0`)
+## Текущий состав возможностей (`v1.0.1`)
 
 1. **Нативное Windows-приложение и трей (`desktop.py`, `tray.py`, `autostart.py`):**
    - единый процесс с нативным окном `pywebview` (`Edge WebView2`), локальным сервером `uvicorn` и системным треем `pystray` (без Electron и Node.js);

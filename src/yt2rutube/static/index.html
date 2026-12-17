@@ -6,7 +6,7 @@
   <title>yt-to-rutube · Панель управления</title>
   <link id="favicon-link" rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="alternate icon" href="/favicon.ico">
-  <link rel="stylesheet" href="/static/styles.css?v=8">
+  <link rel="stylesheet" href="/static/styles.css?v=9">
 </head>
 <body>
   <header class="topbar">
@@ -77,7 +77,10 @@
         Плейлисты YouTube <span class="tab-count" id="playlists-count">0</span>
       </button>
       <button type="button" class="tab" data-tab="history" role="tab" aria-selected="false">
-        История и настройки <span class="tab-count" id="history-count">0</span>
+        История <span class="tab-count" id="history-count">0</span>
+      </button>
+      <button type="button" class="tab" data-tab="settings" role="tab" aria-selected="false">
+        Настройки
       </button>
     </nav>
 
@@ -188,8 +191,85 @@
       <div id="playlists-list" class="queue-stack"></div>
     </section>
 
-    <!-- Вкладка 4: История и настройки -->
+    <!-- Вкладка 4: История публикаций -->
     <section class="tab-panel" id="panel-history" role="tabpanel" hidden>
+      <div class="history-block">
+        <div class="section-toolbar">
+          <h2 class="section-title">История публикаций</h2>
+          <div class="toolbar-actions">
+            <input type="search" id="history-search" class="text-input search-input" placeholder="Поиск по названию или ID...">
+            <select id="history-filter" class="select-input">
+              <option value="all">Все статусы</option>
+              <option value="published">Опубликовано</option>
+              <option value="processing">Обработка</option>
+              <option value="moderation">Модерация</option>
+              <option value="rejected">Отклонено</option>
+              <option value="failed">Ошибки</option>
+              <option value="deleted">Удалено</option>
+            </select>
+            <button type="button" class="btn-secondary" id="btn-sync-rutube" title="Сверить статусы видео в истории и очереди с каналом RUTUBE">Сверить с RUTUBE</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Дата</th>
+                <th>Видео</th>
+                <th>Категория</th>
+                <th>Режим</th>
+                <th>Статус</th>
+                <th>Ссылки</th>
+              </tr>
+            </thead>
+            <tbody id="history-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Вкладка 5: Настройки, синхронизация и обновления -->
+    <section class="tab-panel" id="panel-settings" role="tabpanel" hidden>
+      <div class="panel-surface settings-surface" id="data-dir-card">
+        <div class="section-head">
+          <div>
+            <div class="data-dir-title-row">
+              <h2 class="section-title">База данных и синхронизация между ПК</h2>
+              <span class="state-badge" id="data-dir-mode-badge">Локально на этом ПК</span>
+            </div>
+            <p class="section-hint">
+              Здесь хранятся history.json, queue.json и playlists.json. Выберите папку облачного диска (Яндекс Диск, Google Диск, OneDrive) или локальный Git-репозиторий для синхронизации между ПК.
+            </p>
+          </div>
+          <span class="section-hint" id="settings-app-version"></span>
+        </div>
+
+        <div class="data-dir-current">
+          <span class="data-dir-current-label">Текущая папка базы:</span>
+          <code id="data-dir-current-path" class="data-dir-path"></code>
+        </div>
+
+        <div class="field-row">
+          <label class="field-label" for="input-data-dir">Путь к папке базы данных</label>
+          <div class="path-input-row">
+            <input type="text" id="input-data-dir" class="text-input"
+              placeholder="Например: C:\Users\Name\YandexDisk\yt-to-rutube">
+            <button type="button" class="btn-secondary" id="btn-choose-data-dir">Выбрать папку...</button>
+          </div>
+        </div>
+
+        <label class="check-row">
+          <input type="checkbox" id="set-copy-missing-data" checked>
+          <span>Перенести локальные файлы, если в новой папке их ещё нет</span>
+        </label>
+
+        <div class="form-footer">
+          <button type="button" class="btn-ghost" id="btn-reset-data-dir">Сбросить на локальную</button>
+          <button type="button" class="btn-primary" id="btn-save-data-dir">Сохранить папку базы</button>
+        </div>
+      </div>
+
       <div class="panel-surface settings-surface">
         <div class="section-head">
           <div>
@@ -248,45 +328,6 @@
             <option value="api">Только прямой HTTP API (без браузера)</option>
             <option value="browser">Только браузер Chrome / Playwright (классический)</option>
           </select>
-        </div>
-      </div>
-
-      <div class="panel-surface settings-surface" id="data-dir-card">
-        <div class="section-head">
-          <div>
-            <div class="data-dir-title-row">
-              <h2 class="section-title">База данных и синхронизация между ПК</h2>
-              <span class="state-badge" id="data-dir-mode-badge">Локально на этом ПК</span>
-            </div>
-            <p class="section-hint">
-              Здесь хранятся history.json, queue.json и playlists.json. Выберите папку облачного диска (Яндекс Диск, Google Диск, OneDrive) или локальный Git-репозиторий для синхронизации между ПК.
-            </p>
-          </div>
-          <span class="section-hint" id="settings-app-version"></span>
-        </div>
-
-        <div class="data-dir-current">
-          <span class="data-dir-current-label">Текущая папка базы:</span>
-          <code id="data-dir-current-path" class="data-dir-path"></code>
-        </div>
-
-        <div class="field-row">
-          <label class="field-label" for="input-data-dir">Путь к папке базы данных</label>
-          <div class="path-input-row">
-            <input type="text" id="input-data-dir" class="text-input"
-              placeholder="Например: C:\Users\Name\YandexDisk\yt-to-rutube">
-            <button type="button" class="btn-secondary" id="btn-choose-data-dir">Выбрать папку...</button>
-          </div>
-        </div>
-
-        <label class="check-row">
-          <input type="checkbox" id="set-copy-missing-data" checked>
-          <span>Перенести локальные файлы, если в новой папке их ещё нет</span>
-        </label>
-
-        <div class="form-footer">
-          <button type="button" class="btn-ghost" id="btn-reset-data-dir">Сбросить на локальную</button>
-          <button type="button" class="btn-primary" id="btn-save-data-dir">Сохранить папку базы</button>
         </div>
       </div>
 
@@ -353,46 +394,11 @@
           </div>
         </div>
       </div>
-
-      <div class="history-block">
-        <div class="section-toolbar">
-          <h2 class="section-title">История публикаций</h2>
-          <div class="toolbar-actions">
-            <input type="search" id="history-search" class="text-input search-input" placeholder="Поиск по названию или ID...">
-            <select id="history-filter" class="select-input">
-              <option value="all">Все статусы</option>
-              <option value="published">Опубликовано</option>
-              <option value="processing">Обработка</option>
-              <option value="moderation">Модерация</option>
-              <option value="rejected">Отклонено</option>
-              <option value="failed">Ошибки</option>
-              <option value="deleted">Удалено</option>
-            </select>
-            <button type="button" class="btn-secondary" id="btn-sync-rutube" title="Сверить статусы видео в истории и очереди с каналом RUTUBE">Сверить с RUTUBE</button>
-          </div>
-        </div>
-
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>Дата</th>
-                <th>Видео</th>
-                <th>Категория</th>
-                <th>Режим</th>
-                <th>Статус</th>
-                <th>Ссылки</th>
-              </tr>
-            </thead>
-            <tbody id="history-tbody"></tbody>
-          </table>
-        </div>
-      </div>
     </section>
   </main>
 
   <div class="toast-region" id="toast-region" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>
