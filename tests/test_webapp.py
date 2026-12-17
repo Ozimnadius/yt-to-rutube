@@ -294,8 +294,8 @@ def test_webapp_upload_engine_setting_validation_and_ui_controls(tmp_path: Path)
     index_html = client.get("/").text
     assert 'id="set-upload-engine"' in index_html
     assert "Движок загрузки RUTUBE" in index_html
-    assert "/static/styles.css?v=10" in index_html
-    assert "/static/app.js?v=10" in index_html
+    assert "/static/styles.css?v=11" in index_html
+    assert "/static/app.js?v=11" in index_html
     assert 'id="btn-sync-rutube"' in index_html
     assert 'value="processing"' in index_html
     assert 'value="moderation"' in index_html
@@ -1179,6 +1179,49 @@ def test_webapp_yandex_cloud_endpoints_and_tombstones(
     assert disc.json()["cloud_sync"]["enabled"] is False
     assert cfg.queue_path.is_file()
     assert cfg.playlists_path.is_file()
+
+
+def test_webapp_yandex_cloud_ui_elements_and_static_version(tmp_path: Path) -> None:
+    client, _worker = _make_client(tmp_path)
+
+    html = client.get("/").text
+    assert "/static/styles.css?v=11" in html
+    assert "/static/app.js?v=11" in html
+
+    # Плашка в шапке (скрыта по умолчанию)
+    assert 'id="cloud-pill" hidden' in html
+    assert 'id="cloud-dot"' in html
+    assert 'id="cloud-label"' in html
+    assert 'id="btn-cloud-sync"' in html
+
+    # Карточка Яндекс Диска - первая в #panel-settings (выше #data-dir-card и #updates-card)
+    settings_start = html.index('id="panel-settings"')
+    yandex_card_pos = html.index('id="yandex-cloud-card"')
+    data_dir_pos = html.index('id="data-dir-card"')
+    updates_pos = html.index('id="updates-card"')
+    assert settings_start < yandex_card_pos < data_dir_pos < updates_pos
+
+    for elem_id in (
+        "yandex-status-badge",
+        "btn-yandex-connect",
+        "yandex-code-box",
+        "input-yandex-code",
+        "btn-yandex-confirm",
+        "btn-yandex-reopen",
+        "btn-yandex-sync",
+        "btn-yandex-disconnect",
+    ):
+        assert f'id="{elem_id}"' in html
+
+    js = client.get("/static/app.js").text
+    assert "/api/cloud/yandex/start" in js
+    assert "/api/cloud/yandex/complete" in js
+    assert "/api/cloud/yandex/sync" in js
+    assert "/api/cloud/yandex/disconnect" in js
+    assert "cloud-pill" in js
+    assert "yandex-code-box" in js
+    assert "cloud_sync_enabled" in js
+
 
 
 

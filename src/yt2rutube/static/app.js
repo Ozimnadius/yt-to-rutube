@@ -16,6 +16,8 @@ const state = {
   dataDir: "",
   dataDirOverride: null,
   updates: null,
+  cloudSync: null,
+  yandexAuthUrl: "",
 };
 
 function isEditingQueue() {
@@ -291,7 +293,18 @@ function renderWorkerSnapshot(snap) {
       snap.update_op_message || ""
     );
   }
+  if (snap.cloud_sync_enabled !== undefined) {
+    renderCloudSync({
+      ...(state.cloudSync || {}),
+      enabled: Boolean(snap.cloud_sync_enabled),
+      status: snap.cloud_sync_status ?? null,
+      login: snap.cloud_sync_login ?? null,
+      last_synced_at: snap.cloud_sync_last_at ?? state.cloudSync?.last_synced_at ?? null,
+      message: snap.cloud_sync_message ?? "",
+    });
+  }
   syncUpdateButtonsDisabled();
+  syncCloudButtonsDisabled();
 }
 
 function renderPreview() {
@@ -953,6 +966,113 @@ function syncUpdateButtonsDisabled() {
   }
 }
 
+function syncCloudButtonsDisabled() {
+  const workerBusy = state.worker.state === "running";
+  for (const id of ["btn-cloud-sync", "btn-yandex-sync", "btn-yandex-confirm"]) {
+    const btn = $(id);
+    if (btn && !btn.dataset.busy) {
+      btn.disabled = workerBusy;
+    }
+  }
+}
+
+function renderCloudSync(cloud) {
+  const info = cloud || { enabled: false, status: "disabled", login: null, last_synced_at: null, message: "" };
+  state.cloudSync = info;
+  const enabled = Boolean(info.enabled);
+  const status = info.status || (enabled ? "noop" : "disabled");
+  const login = info.login || info.display_name || "";
+
+  const pill = $("cloud-pill");
+  const dot = $("cloud-dot");
+  const pillLabel = $("cloud-label");
+  if (pill) {
+    pill.hidden = !enabled;
+  }
+  if (dot && pillLabel) {
+    if (status === "auth_required") {
+      dot.className = "pill-dot is-warn";
+      pillLabel.textContent = "Яндекс Диск: нужен вход";
+    } else if (status === "error") {
+      dot.className = "pill-dot is-err";
+      pillLabel.textContent = "Яндекс Диск: ошибка сети";
+    } else {
+      dot.className = "pill-dot is-ok";
+      pillLabel.textContent = "Яндекс Диск";
+    }
+  }
+
+  const badge = $("yandex-status-badge");
+  const statusText = $("yandex-status-text");
+  if (badge) {
+    if (!enabled) {
+      badge.textContent = "Не подключён";
+      badge.className = "state-badge";
+    } else if (status === "auth_required") {
+      badge.textContent = "Требуется повторный вход";
+      badge.className = "state-badge is-warn";
+    } else if (status === "error") {
+      badge.textContent = "Ошибка сети";
+      badge.className = "state-badge is-err";
+    } else {
+      badge.textContent = login ? `Подключён: ${login}` : "Подключён";
+      badge.className = "state-badge is-ok";
+    }
+  }
+
+  if (statusText) {
+    if (enabled && (status === "auth_required" || status === "error") && info.message) {
+      statusText.textContent = info.message;
+    } else {
+      statusText.textContent =
+        "Автоматически синхронизирует и объединяет историю, очередь и подписки между вашими ПК через приватную папку приложения на Яндекс Диске.";
+    }
+  }
+
+  const discActions = $("yandex-disconnected-actions");
+  if (discActions) {
+    discActions.hidden = enabled;
+  }
+
+  const connBox = $("yandex-connected-box");
+  if (connBox) {
+    connBox.hidden = !enabled;
+  }
+
+  const codeBox = $("yandex-code-box");
+  if (codeBox && enabled && status !== "auth_required") {
+    codeBox.hidden = true;
+  }
+
+  const loginEl = $("yandex-account-login");
+  if (loginEl) {
+    loginEl.textContent = login || "Яндекс Диск";
+  }
+
+  const lastSyncedEl = $("yandex-last-synced");
+  if (lastSyncedEl) {
+    lastSyncedEl.textContent = info.last_synced_at
+      ? `Последняя синхронизация: ${formatIsoDate(info.last_synced_at)}`
+      : "Синхронизация ещё не выполнялась";
+  }
+
+  const reconnectBtn = $("btn-yandex-reconnect");
+  if (reconnectBtn) {
+    reconnectBtn.hidden = !(enabled && status === "auth_required");
+  }
+
+  syncCloudButtonsDisabled();
+}
+
+async function refreshCloudStatus() {
+  try {
+    const data = await apiFetch("/api/cloud/yandex/status");
+    renderCloudSync(data);
+  } catch (_err) {
+    // Ошибку статуса облака не делаем критичной
+  }
+}
+
 function renderUpdateOperation(inProgress, progressPct, message) {
   const wrap = $("update-op-progress-wrap");
   if (!wrap) return;
@@ -1190,6 +1310,9 @@ async function refreshAll() {
   state.categories = cats.categories || [];
   populateCategorySelects();
   renderSettings(st.settings || {}, st);
+  if (st.cloud_sync) {
+    renderCloudSync(st.cloud_sync);
+  }
   renderWorkerSnapshot(st.worker || {});
   await Promise.all([refreshQueue(), refreshPlaylists(), refreshHistory(), refreshUpdates()]);
 }
@@ -1209,6 +1332,8 @@ function connectSse() {
       const prevUpdateAvail = state.worker.update_available;
       const prevLatestVer = state.worker.latest_version;
       const prevUpdateBusy = state.worker.update_in_progress;
+      const prevCloudLastAt = state.worker.cloud_sync_last_at;
+      const prevCloudStatus = state.worker.cloud_sync_status;
       const snap = JSON.parse(ev.data);
       renderWorkerSnapshot(snap);
 
@@ -1220,9 +1345,21 @@ function connectSse() {
         (prevUpdateAvail !== undefined && prevUpdateAvail !== snap.update_available) ||
         (prevLatestVer !== undefined && prevLatestVer !== snap.latest_version) ||
         (prevUpdateBusy === true && snap.update_in_progress === false);
+      const cloudSyncedNow =
+        snap.cloud_sync_status === "synced" &&
+        (prevCloudLastAt !== snap.cloud_sync_last_at || prevCloudStatus !== snap.cloud_sync_status);
 
       if (updateChanged) {
         refreshUpdates();
+      }
+      if (cloudSyncedNow) {
+        if (isEditingQueue()) {
+          state.pendingQueueRefresh = true;
+        } else {
+          refreshQueue();
+        }
+        refreshPlaylists();
+        refreshHistory();
       }
 
       const syncStages = new Set([
@@ -1408,6 +1545,164 @@ function bindActions() {
       showToast(err.message, true);
     }
   });
+
+  async function startYandexAuthFlow(triggerBtn) {
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+    }
+    try {
+      const res = await apiFetch("/api/cloud/yandex/start", { method: "POST" });
+      state.yandexAuthUrl = res.auth_url || "";
+      if (state.yandexAuthUrl) {
+        openExternalUrl(state.yandexAuthUrl);
+      }
+      const codeBox = $("yandex-code-box");
+      if (codeBox) {
+        codeBox.hidden = false;
+      }
+      const codeInput = $("input-yandex-code");
+      if (codeInput) {
+        codeInput.value = "";
+        codeInput.focus();
+      }
+      showToast("Открыта страница Яндекса. Подтвердите доступ и вставьте код ниже");
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+      }
+    }
+  }
+
+  const yandexConnectBtn = $("btn-yandex-connect");
+  if (yandexConnectBtn) {
+    yandexConnectBtn.addEventListener("click", () => startYandexAuthFlow(yandexConnectBtn));
+  }
+
+  const yandexReconnectBtn = $("btn-yandex-reconnect");
+  if (yandexReconnectBtn) {
+    yandexReconnectBtn.addEventListener("click", () => startYandexAuthFlow(yandexReconnectBtn));
+  }
+
+  const yandexReopenBtn = $("btn-yandex-reopen");
+  if (yandexReopenBtn) {
+    yandexReopenBtn.addEventListener("click", () => {
+      if (state.yandexAuthUrl) {
+        openExternalUrl(state.yandexAuthUrl);
+      } else {
+        startYandexAuthFlow(yandexReopenBtn);
+      }
+    });
+  }
+
+  async function confirmYandexCode() {
+    const codeInput = $("input-yandex-code");
+    const confirmBtn = $("btn-yandex-confirm");
+    const code = (codeInput?.value || "").trim();
+    if (!code) {
+      showToast("Вставьте 7-значный код подтверждения со страницы Яндекса", true);
+      if (codeInput) codeInput.focus();
+      return;
+    }
+    if (confirmBtn) {
+      confirmBtn.dataset.busy = "1";
+      confirmBtn.disabled = true;
+      confirmBtn.textContent = "Подключение...";
+    }
+    try {
+      const res = await apiFetch("/api/cloud/yandex/complete", {
+        method: "POST",
+        body: JSON.stringify({ code }),
+      });
+      if (codeInput) codeInput.value = "";
+      const codeBox = $("yandex-code-box");
+      if (codeBox) codeBox.hidden = true;
+      state.yandexAuthUrl = "";
+      if (res.cloud_sync) renderCloudSync(res.cloud_sync);
+      if (res.worker) renderWorkerSnapshot(res.worker);
+      await Promise.all([refreshQueue(), refreshPlaylists(), refreshHistory()]);
+      const loginName = res.cloud_sync?.login ? ` (${res.cloud_sync.login})` : "";
+      const syncMsg = res.sync?.message ? `. ${res.sync.message}` : "";
+      showToast(`Яндекс Диск подключён${loginName}${syncMsg}`);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      if (confirmBtn) {
+        delete confirmBtn.dataset.busy;
+        confirmBtn.textContent = "Подтвердить код";
+      }
+      syncCloudButtonsDisabled();
+    }
+  }
+
+  const yandexConfirmBtn = $("btn-yandex-confirm");
+  if (yandexConfirmBtn) {
+    yandexConfirmBtn.addEventListener("click", confirmYandexCode);
+  }
+  const yandexCodeInput = $("input-yandex-code");
+  if (yandexCodeInput) {
+    yandexCodeInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        confirmYandexCode();
+      }
+    });
+  }
+
+  async function triggerYandexSync(triggerBtn) {
+    const prevText = triggerBtn ? triggerBtn.textContent : "";
+    if (triggerBtn) {
+      triggerBtn.dataset.busy = "1";
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "Синхронизация...";
+    }
+    try {
+      const res = await apiFetch("/api/cloud/yandex/sync", { method: "POST" });
+      if (res.cloud_sync) renderCloudSync(res.cloud_sync);
+      if (res.worker) renderWorkerSnapshot(res.worker);
+      await Promise.all([refreshQueue(), refreshPlaylists(), refreshHistory()]);
+      showToast(res.sync?.message || "Синхронизация с Яндекс Диском выполнена");
+    } catch (err) {
+      showToast(err.message, true);
+      await refreshCloudStatus();
+    } finally {
+      if (triggerBtn) {
+        delete triggerBtn.dataset.busy;
+        triggerBtn.textContent = prevText;
+      }
+      syncCloudButtonsDisabled();
+    }
+  }
+
+  const cloudPillSyncBtn = $("btn-cloud-sync");
+  if (cloudPillSyncBtn) {
+    cloudPillSyncBtn.addEventListener("click", () => triggerYandexSync(cloudPillSyncBtn));
+  }
+  const yandexCardSyncBtn = $("btn-yandex-sync");
+  if (yandexCardSyncBtn) {
+    yandexCardSyncBtn.addEventListener("click", () => triggerYandexSync(yandexCardSyncBtn));
+  }
+
+  const yandexDisconnectBtn = $("btn-yandex-disconnect");
+  if (yandexDisconnectBtn) {
+    yandexDisconnectBtn.addEventListener("click", async () => {
+      yandexDisconnectBtn.disabled = true;
+      try {
+        const res = await apiFetch("/api/cloud/yandex/disconnect", { method: "POST" });
+        state.yandexAuthUrl = "";
+        const codeBox = $("yandex-code-box");
+        if (codeBox) codeBox.hidden = true;
+        if (res.cloud_sync) renderCloudSync(res.cloud_sync);
+        if (res.worker) renderWorkerSnapshot(res.worker);
+        showToast("Яндекс Диск отключён. Локальные файлы базы сохранены");
+      } catch (err) {
+        showToast(err.message, true);
+      } finally {
+        yandexDisconnectBtn.disabled = false;
+      }
+    });
+  }
 
   $("quick-schedule-toggle").addEventListener("change", async (ev) => {
     const enabled = ev.target.checked;

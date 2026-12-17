@@ -794,6 +794,49 @@ button:disabled {
   white-space: nowrap;
 }
 
+.cloud-code-box {
+  margin-top: 14px;
+  padding: 12px 14px;
+  background: var(--bg-page);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+}
+
+.cloud-code-steps {
+  margin: 0 0 10px;
+  font-size: 0.875rem;
+  color: var(--text-primary);
+  line-height: 1.5;
+}
+
+.cloud-code-input {
+  max-width: 280px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.04em;
+}
+
+.cloud-connected-box {
+  margin-top: 14px;
+}
+
+.cloud-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  background: var(--bg-page);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  font-size: 0.875rem;
+}
+
+.cloud-connected-footer {
+  margin-top: 12px;
+  padding-top: 12px;
+}
+
 .updates-meta-row {
   display: flex;
   flex-wrap: wrap;

@@ -6,7 +6,7 @@
   <title>yt-to-rutube · Панель управления</title>
   <link id="favicon-link" rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="alternate icon" href="/favicon.ico">
-  <link rel="stylesheet" href="/static/styles.css?v=10">
+  <link rel="stylesheet" href="/static/styles.css?v=11">
 </head>
 <body>
   <header class="topbar">
@@ -29,6 +29,12 @@
         <div class="status-pill" id="git-pill" hidden>
           <span id="git-label">Git: готов</span>
           <button type="button" class="btn-inline" id="btn-git-pull" title="Подтянуть изменения очереди и истории с другого ПК">Подтянуть</button>
+        </div>
+
+        <div class="status-pill" id="cloud-pill" hidden>
+          <span class="pill-dot" id="cloud-dot"></span>
+          <span id="cloud-label">Яндекс Диск</span>
+          <button type="button" class="btn-inline" id="btn-cloud-sync" title="Синхронизировать очередь, плейлисты и историю с Яндекс Диском">Синхронизировать</button>
         </div>
 
         <button type="button" class="status-pill update-pill" id="update-pill" hidden title="Доступна новая версия программы - нажмите для перехода к установке">
@@ -165,7 +171,7 @@
       <div class="section-toolbar">
         <div>
           <h2 class="section-title">Очередь публикаций</h2>
-          <p class="section-hint">Синхронизируется через Git между рабочим и домашним ПК. Сериал считается за 1 слот расписания.</p>
+          <p class="section-hint">Синхронизируется между компьютерами через Яндекс Диск или Git. Сериал считается за 1 слот расписания.</p>
         </div>
         <div class="toolbar-actions">
           <button type="button" class="btn-secondary" id="btn-run-next-slot">Выложить 1 следующий слот</button>
@@ -231,15 +237,58 @@
 
     <!-- Вкладка 5: Настройки, синхронизация и обновления -->
     <section class="tab-panel" id="panel-settings" role="tabpanel" hidden>
+      <div class="panel-surface settings-surface" id="yandex-cloud-card">
+        <div class="section-head">
+          <div>
+            <div class="data-dir-title-row">
+              <h2 class="section-title">Облачная синхронизация (Яндекс Диск)</h2>
+              <span class="state-badge" id="yandex-status-badge">Не подключён</span>
+            </div>
+            <p class="section-hint" id="yandex-status-text">
+              Автоматически синхронизирует и объединяет историю, очередь и подписки между вашими ПК через приватную папку приложения на Яндекс Диске.
+            </p>
+          </div>
+          <div class="toolbar-actions" id="yandex-disconnected-actions">
+            <button type="button" class="btn-primary" id="btn-yandex-connect">Подключить Яндекс Диск</button>
+          </div>
+        </div>
+
+        <div class="cloud-code-box" id="yandex-code-box" hidden>
+          <p class="cloud-code-steps">
+            1. Подтвердите доступ на открывшейся странице Яндекса.<br>
+            2. Скопируйте 7-значный код и вставьте ниже:
+          </p>
+          <div class="path-input-row">
+            <input type="text" id="input-yandex-code" class="text-input cloud-code-input"
+              inputmode="numeric" autocomplete="one-time-code" maxlength="32"
+              placeholder="Вставьте 7-значный код Яндекса">
+            <button type="button" class="btn-primary" id="btn-yandex-confirm">Подтвердить код</button>
+            <button type="button" class="btn-secondary" id="btn-yandex-reopen">Открыть страницу повторно</button>
+          </div>
+        </div>
+
+        <div class="cloud-connected-box" id="yandex-connected-box" hidden>
+          <div class="cloud-meta-row">
+            <span>Аккаунт: <strong id="yandex-account-login"></strong></span>
+            <span class="section-hint" id="yandex-last-synced"></span>
+          </div>
+          <div class="form-footer cloud-connected-footer">
+            <button type="button" class="btn-secondary" id="btn-yandex-reconnect" hidden>Войти повторно</button>
+            <button type="button" class="btn-secondary" id="btn-yandex-sync">Синхронизировать сейчас</button>
+            <button type="button" class="btn-danger" id="btn-yandex-disconnect">Отключить</button>
+          </div>
+        </div>
+      </div>
+
       <div class="panel-surface settings-surface" id="data-dir-card">
         <div class="section-head">
           <div>
             <div class="data-dir-title-row">
-              <h2 class="section-title">База данных и синхронизация между ПК</h2>
+              <h2 class="section-title">Локальная папка базы данных и Git</h2>
               <span class="state-badge" id="data-dir-mode-badge">Локально на этом ПК</span>
             </div>
             <p class="section-hint">
-              Здесь хранятся history.json, queue.json и playlists.json. Выберите папку облачного диска (Яндекс Диск, Google Диск, OneDrive) или локальный Git-репозиторий для синхронизации между ПК.
+              Здесь хранятся history.json, queue.json и playlists.json. При желании выберите отдельную папку синхронизации или локальный Git-репозиторий.
             </p>
           </div>
           <span class="section-hint" id="settings-app-version"></span>
@@ -399,6 +448,6 @@
 
   <div class="toast-region" id="toast-region" aria-live="polite"></div>
 
-  <script src="/static/app.js?v=10"></script>
+  <script src="/static/app.js?v=11"></script>
 </body>
 </html>
