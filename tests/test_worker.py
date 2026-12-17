@@ -1146,4 +1146,210 @@ def test_worker_invalidates_update_cache_when_github_release_repo_changes(
     assert checked_repos == ["Ozimnadius/yt-to-rutube", "OtherOrg/yt-to-rutube-fork"]
 
 
+def test_worker_yandex_disk_auth_sync_tombstones_and_disconnect(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from yt2rutube import worker as worker_module
+    from yt2rutube.yandex_disk import (
+        TombstoneStore,
+        YandexAuthTokens,
+        YandexSyncResult,
+        YandexTokenStore,
+    )
+
+    cfg = load_config(root_dir=tmp_path)
+    q_store = QueueStore(cfg.queue_path)
+    item = q_store.add_single(_queue_video(1))
+
+    sync_calls: list[str] = []
+
+    class FakeYandexClient:
+        def load_sync_state(self, profile_dir: Path) -> dict[str, Any]:
+            state_file = Path(profile_dir) / "yandex_sync_state.json"
+            if not state_file.is_file():
+                return {"files": {}, "last_synced_at": None}
+            return json.loads(state_file.read_text(encoding="utf-8"))
+
+        def clear_sync_state(self, profile_dir: Path) -> None:
+            (Path(profile_dir) / "yandex_sync_state.json").unlink(missing_ok=True)
+
+        def sync_all(self, active_cfg: AppConfig, client: Any = None) -> YandexSyncResult:
+            sync_calls.append("sync")
+            tokens = YandexTokenStore(active_cfg.profile_dir).load()
+            if tokens is None:
+                return YandexSyncResult(status="disabled", message="Не подключён")
+            (active_cfg.profile_dir / "yandex_sync_state.json").write_text(
+                json.dumps({"files": {}, "last_synced_at": "2026-12-17T12:30:00Z"}),
+                encoding="utf-8",
+            )
+            return YandexSyncResult(
+                status="synced",
+                pulled=[],
+                pushed=["queue.json"],
+                login=tokens.login,
+                synced_at="2026-12-17T12:30:00Z",
+                message="База синхронизирована с Яндекс Диском",
+            )
+
+    monkeypatch.setattr(
+        worker_module,
+        "exchange_code_for_token",
+        lambda code, verifier, client_id=..., client=None: YandexAuthTokens(
+            access_token="tok_worker_1",
+            refresh_token="ref_worker_1",
+            expires_at="2027-01-01T00:00:00Z",
+        ),
+    )
+    monkeypatch.setattr(
+        worker_module,
+        "get_disk_info",
+        lambda token, client=None: {"login": "demo-worker", "display_name": "Демо"},
+    )
+
+    class SimpleUploader:
+        def upload_video(self, downloaded: DownloadedVideo, **_kw) -> UploadResult:
+            return UploadResult(rutube_url="https://rutube.ru/video/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/", status="published")
+
+    worker = QueueWorker(
+        root_dir=cfg.root_dir,
+        uploader_factory=lambda _c: SimpleUploader(),
+        downloader=_make_fake_downloader(tmp_path),
+        fetcher=lambda url, _c: _meta(url.rsplit("/", 1)[-1]),
+        git_puller=_noop_pull_ok,
+        git_pusher=_noop_git_ok,
+        yandex_sync_client=FakeYandexClient(),
+    )
+
+    # 1. Изначально отключено
+    init_st = worker.get_yandex_disk_status()
+    assert init_st["enabled"] is False
+    assert worker.get_snapshot().cloud_sync_enabled is False
+
+    # 2. Старт и завершение PKCE-авторизации -> сохраняет токен и делает первую синхронизацию
+    started = worker.start_yandex_disk_auth()
+    assert started["auth_url"].startswith("https://oauth.yandex.ru/authorize?")
+    assert started["expires_in_sec"] == 900
+
+    completed = worker.complete_yandex_disk_auth("1234567")
+    assert completed["cloud_sync"]["enabled"] is True
+    assert completed["cloud_sync"]["login"] == "demo-worker"
+    assert completed["sync"]["status"] == "synced"
+    assert worker.get_snapshot().cloud_sync_enabled is True
+    assert worker.get_snapshot().cloud_sync_login == "demo-worker"
+    assert len(sync_calls) == 1
+
+    # 3. При state == "running" ручная синхронизация возвращает ProfileBusyError
+    worker._update_snapshot(state="running")
+    with pytest.raises(ProfileBusyError):
+        worker.sync_yandex_disk_now()
+    worker._update_snapshot(state="idle")
+
+    # 4. Публикация карточки очереди фиксирует tombstone на удалённую карточку и пушит в облако
+    done_item = worker.process_item(item.id, trigger="manual")
+    assert done_item.status == "published"
+    ts_data = TombstoneStore(cfg.profile_dir).load()
+    assert item.id in ts_data["queue_deleted"]
+    assert len(sync_calls) >= 2
+
+    # 5. Отключение удаляет токены и sync_state, НЕ трогая history.json
+    assert cfg.history_path.is_file()
+    history_before = cfg.history_path.read_text(encoding="utf-8")
+    disc = worker.disconnect_yandex_disk()
+    assert disc["disconnected"] is True
+    assert disc["cloud_sync"]["enabled"] is False
+    assert not (cfg.profile_dir / "yandex_disk_auth.json").exists()
+    assert not (cfg.profile_dir / "yandex_sync_state.json").exists()
+    assert cfg.history_path.read_text(encoding="utf-8") == history_before
+
+
+def test_worker_yandex_disk_background_loop_and_schedule_dedup(tmp_path: Path) -> None:
+    import threading
+    from yt2rutube.yandex_disk import YandexAuthTokens, YandexSyncResult, YandexTokenStore
+
+    cfg = load_config(root_dir=tmp_path)
+    save_config_overrides(
+        tmp_path,
+        {
+            "schedule_enabled": True,
+            "schedule_time": "18:00",
+            "daily_limit": 1,
+            "upload_engine": "browser",
+            "auto_check_updates": False,
+        },
+    )
+    YandexTokenStore(cfg.profile_dir).save(
+        YandexAuthTokens(
+            access_token="tok_bg",
+            refresh_token="ref_bg",
+            expires_at="2027-01-01T00:00:00Z",
+            login="demo-bg",
+        )
+    )
+    QueueStore(cfg.queue_path).add_single(_queue_video(1))
+
+    bg_synced = threading.Event()
+    pull_history_on_sync = {"enabled": False}
+
+    class BgFakeClient:
+        def load_sync_state(self, _profile_dir: Path) -> dict[str, Any]:
+            return {"files": {}, "last_synced_at": None}
+
+        def clear_sync_state(self, _profile_dir: Path) -> None:
+            pass
+
+        def sync_all(self, active_cfg: AppConfig, client: Any = None) -> YandexSyncResult:
+            bg_synced.set()
+            pulled: list[str] = []
+            if pull_history_on_sync["enabled"]:
+                # Симулируем, что 2-й ПК уже закрыл сегодняшнее расписание!
+                HistoryStore(active_cfg.history_path).record(
+                    HistoryEntry(
+                        youtube_id="already_from_pc2",
+                        youtube_url="https://youtu.be/already_from_pc2",
+                        title="Слот со 2-го ПК",
+                        category="Аниме",
+                        status="published",
+                        rutube_url="https://rutube.ru/video/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/",
+                        uploaded_at="2026-12-17T18:01:00Z",
+                        trigger="scheduled",
+                    )
+                )
+                pulled = ["history.json"]
+            return YandexSyncResult(
+                status="synced" if pulled else "noop",
+                pulled=pulled,
+                pushed=[],
+                login="demo-bg",
+                synced_at="2026-12-17T18:05:00Z",
+                message="Синхронизировано",
+            )
+
+    fixed_now = datetime(2026, 12, 17, 18, 10, 0, tzinfo=timezone.utc)
+    worker = QueueWorker(
+        root_dir=cfg.root_dir,
+        git_puller=_noop_pull_ok,
+        git_pusher=_noop_git_ok,
+        clock=lambda: fixed_now,
+        poll_interval_sec=0.03,
+        cloud_sync_interval_sec=0.05,
+        yandex_sync_client=BgFakeClient(),
+    )
+
+    # 1. В _run_loop() фоновая синхронизация стартует сама
+    worker.start()
+    try:
+        assert bg_synced.wait(timeout=3.0), "Фоновая синхронизация Яндекс Диска не запустилась в _run_loop()"
+        assert worker.get_snapshot().cloud_sync_enabled is True
+        assert worker.get_snapshot().cloud_sync_login == "demo-bg"
+    finally:
+        worker.stop()
+
+    # 2. В tick_schedule() синхронизация с Яндекс Диском подтягивает закрытый 2-м ПК слот -> limit_reached
+    pull_history_on_sync["enabled"] = True
+    assert worker.tick_schedule() == "limit_reached"
+
+
+
 

@@ -47,6 +47,7 @@ from yt2rutube.queue_store import PlaylistStore, QueueStore, QueueVideo
 from yt2rutube.updater import UpdateError
 from yt2rutube.uploader import AuthRequiredError, UploadError
 from yt2rutube.worker import ProfileBusyError, QueueWorker
+from yt2rutube.yandex_disk import YandexDiskAuthError, YandexDiskError
 
 
 STATIC_DIR = get_static_dir()
@@ -132,6 +133,10 @@ class PatchSettingsRequest(BaseModel):
 class DataDirRequest(BaseModel):
     data_dir: str | None = None
     copy_missing: bool = True
+
+
+class YandexCompleteRequest(BaseModel):
+    code: str = ""
 
 
 def is_server_running(host: str, port: int, timeout: float = 1.5) -> bool:
@@ -282,15 +287,15 @@ def create_app(
 
     def _bg_git_sync(target_path: Path, message: str, repo_dir: Path | None = None) -> None:
         effective_repo_dir = repo_dir if repo_dir is not None else load_config(base_dir).data_dir
-        if git_pusher is sync_files and not is_git_repo(effective_repo_dir):
-            return
-        if target_path.is_file():
-            git_pusher(
-                repo_dir=effective_repo_dir,
-                paths=[target_path],
-                message=message,
-                push=True,
-            )
+        if not (git_pusher is sync_files and not is_git_repo(effective_repo_dir)):
+            if target_path.is_file():
+                git_pusher(
+                    repo_dir=effective_repo_dir,
+                    paths=[target_path],
+                    message=message,
+                    push=True,
+                )
+        active_worker.sync_yandex_background(force=True)
 
     @app.get("/", response_class=HTMLResponse)
     def serve_index() -> Any:
@@ -348,6 +353,7 @@ def create_app(
         return {
             "worker": asdict(active_worker.get_snapshot()),
             "settings": _settings_dict(cfg, git_sync_available=git_available),
+            "cloud_sync": active_worker.get_yandex_disk_status(),
             **_meta_fields(cfg, git_sync_available=git_available),
         }
 
@@ -525,6 +531,7 @@ def create_app(
         removed = QueueStore(cfg.queue_path).remove(item_id)
         if not removed:
             raise HTTPException(status_code=404, detail="Задача не найдена в очереди.")
+        active_worker.record_cloud_deletion("queue", item_id)
         bg.add_task(
             _bg_git_sync,
             cfg.queue_path,
@@ -609,6 +616,7 @@ def create_app(
         cfg = load_config(base_dir)
         if not PlaylistStore(cfg.playlists_path).remove_playlist(pl_id):
             raise HTTPException(status_code=404, detail="Плейлист не найден.")
+        active_worker.record_cloud_deletion("playlists", pl_id)
         bg.add_task(
             _bg_git_sync,
             cfg.playlists_path,
@@ -731,6 +739,59 @@ def create_app(
     def post_git_pull() -> dict[str, Any]:
         res = active_worker.sync_git_now()
         return {"git_sync": asdict(res), "worker": asdict(active_worker.get_snapshot())}
+
+    @app.get("/api/cloud/yandex/status")
+    def get_yandex_cloud_status() -> dict[str, Any]:
+        return active_worker.get_yandex_disk_status()
+
+    @app.post("/api/cloud/yandex/start")
+    def post_yandex_cloud_start() -> dict[str, Any]:
+        try:
+            return active_worker.start_yandex_disk_auth()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/cloud/yandex/complete")
+    def post_yandex_cloud_complete(req: YandexCompleteRequest) -> dict[str, Any]:
+        try:
+            return active_worker.complete_yandex_disk_auth(req.code)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except ProfileBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except YandexDiskAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except YandexDiskError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    @app.post("/api/cloud/yandex/sync")
+    def post_yandex_cloud_sync() -> dict[str, Any]:
+        try:
+            res = active_worker.sync_yandex_disk_now()
+        except ProfileBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except YandexDiskAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except YandexDiskError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        sync_info = res.get("sync") or {}
+        st = sync_info.get("status")
+        if st == "auth_required":
+            raise HTTPException(
+                status_code=401,
+                detail=sync_info.get("message") or "Требуется повторный вход в Яндекс Диск.",
+            )
+        if st == "error":
+            raise HTTPException(
+                status_code=502,
+                detail=sync_info.get("message") or "Ошибка синхронизации с Яндекс Диском.",
+            )
+        return res
+
+    @app.post("/api/cloud/yandex/disconnect")
+    def post_yandex_cloud_disconnect() -> dict[str, Any]:
+        return active_worker.disconnect_yandex_disk()
 
     @app.get("/api/updates/status")
     def get_updates_status() -> dict[str, Any]:

@@ -1006,6 +1006,182 @@ def test_webapp_hidden_css_rule_and_separate_settings_tab(tmp_path: Path) -> Non
         assert f'class="tab-panel" id="panel-{tab_name}"' in html
 
 
+def test_webapp_yandex_cloud_endpoints_and_tombstones(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from yt2rutube import worker as worker_module
+    from yt2rutube.yandex_disk import (
+        TombstoneStore,
+        YandexAuthTokens,
+        YandexDiskAuthError,
+        YandexDiskError,
+        YandexSyncResult,
+        YandexTokenStore,
+    )
+
+    cfg = load_config(root_dir=tmp_path)
+    sync_mode = {"status": "synced", "calls": 0}
+
+    class FakeApiYandexClient:
+        def load_sync_state(self, _profile_dir: Path) -> dict[str, Any]:
+            return {"files": {}, "last_synced_at": "2026-12-17T12:00:00Z"}
+
+        def clear_sync_state(self, _profile_dir: Path) -> None:
+            pass
+
+        def sync_all(self, active_cfg: Any, client: Any = None) -> YandexSyncResult:
+            sync_mode["calls"] += 1
+            tokens = YandexTokenStore(active_cfg.profile_dir).load()
+            if tokens is None:
+                return YandexSyncResult(status="disabled", message="Не подключён")
+            st = sync_mode["status"]
+            if st == "auth_required":
+                return YandexSyncResult(
+                    status="auth_required",
+                    login=tokens.login,
+                    message="Требуется повторный вход",
+                )
+            if st == "error":
+                return YandexSyncResult(
+                    status="error",
+                    login=tokens.login,
+                    message="Сетевая ошибка",
+                )
+            return YandexSyncResult(
+                status="synced",
+                pulled=[],
+                pushed=["queue.json"],
+                login=tokens.login,
+                synced_at="2026-12-17T12:00:00Z",
+                message="Синхронизировано",
+            )
+
+    def _fake_exchange(code: str, verifier: str, client_id: str = "", client: Any = None) -> YandexAuthTokens:
+        clean = code.strip()
+        if clean == "bad_code":
+            raise YandexDiskAuthError("Неверный код подтверждения")
+        if clean == "net_err":
+            raise YandexDiskError("Сервер Яндекса недоступен")
+        return YandexAuthTokens(
+            access_token="tok_api_ok",
+            refresh_token="ref_api_ok",
+            expires_at="2027-01-01T00:00:00Z",
+        )
+
+    monkeypatch.setattr(worker_module, "exchange_code_for_token", _fake_exchange)
+    monkeypatch.setattr(
+        worker_module,
+        "get_disk_info",
+        lambda token, client=None: {"login": "demo-web", "display_name": "Веб Демо"},
+    )
+
+    worker = QueueWorker(
+        root_dir=cfg.root_dir,
+        git_puller=_noop_git,
+        git_pusher=_noop_git,
+        yandex_sync_client=FakeApiYandexClient(),
+    )
+    app = create_app(
+        root_dir=cfg.root_dir,
+        worker=worker,
+        fetcher=lambda url, _c: _fake_meta(url.rsplit("/", 1)[-1]),
+        playlist_fetcher=lambda _url, _c: ("Плейлист", []),
+        git_pusher=_noop_git,
+        start_worker_on_boot=False,
+    )
+    client = TestClient(app)
+
+    # 1. Изначальный статус в /api/state и /api/cloud/yandex/status
+    st_resp = client.get("/api/state")
+    assert st_resp.status_code == 200
+    assert st_resp.json()["cloud_sync"]["enabled"] is False
+    assert st_resp.json()["worker"]["cloud_sync_enabled"] is False
+
+    cloud_st = client.get("/api/cloud/yandex/status")
+    assert cloud_st.status_code == 200
+    assert cloud_st.json()["enabled"] is False
+
+    # 2. /complete до /start или с пустым кодом -> 400
+    assert client.post("/api/cloud/yandex/complete", json={"code": "1234567"}).status_code == 400
+    assert client.post("/api/cloud/yandex/start").status_code == 200
+    assert client.post("/api/cloud/yandex/complete", json={"code": "   "}).status_code == 400
+
+    # 3. Ошибки Яндекса -> 401 и 502, занятый воркер -> 409
+    assert client.post("/api/cloud/yandex/complete", json={"code": "bad_code"}).status_code == 401
+    assert client.post("/api/cloud/yandex/complete", json={"code": "net_err"}).status_code == 502
+    worker._update_snapshot(state="running")
+    assert client.post("/api/cloud/yandex/complete", json={"code": "7654321"}).status_code == 409
+    worker._update_snapshot(state="idle")
+
+    # 4. Успешное подключение
+    ok_comp = client.post("/api/cloud/yandex/complete", json={"code": "7654321"})
+    assert ok_comp.status_code == 200
+    body = ok_comp.json()
+    assert body["cloud_sync"]["enabled"] is True
+    assert body["cloud_sync"]["login"] == "demo-web"
+    assert body["sync"]["status"] == "synced"
+    assert client.get("/api/state").json()["cloud_sync"]["enabled"] is True
+
+    # 5. /sync: 200, 409 при state=="running", 401 при auth_required, 502 при сетевой ошибке
+    assert client.post("/api/cloud/yandex/sync").status_code == 200
+
+    worker._update_snapshot(state="running")
+    assert client.post("/api/cloud/yandex/sync").status_code == 409
+    worker._update_snapshot(state="idle")
+
+    sync_mode["status"] = "auth_required"
+    assert client.post("/api/cloud/yandex/sync").status_code == 401
+
+    sync_mode["status"] = "error"
+    assert client.post("/api/cloud/yandex/sync").status_code == 502
+
+    sync_mode["status"] = "synced"
+
+    # 6. DELETE /api/queue/{id} и DELETE /api/playlists/{id} записывают tombstones и синхронизируются
+    add_q = client.post(
+        "/api/queue",
+        json={
+            "kind": "single",
+            "videos": [
+                {
+                    "youtube_id": "yt_del_1",
+                    "youtube_url": "https://youtu.be/yt_del_1",
+                    "title": "Ролик",
+                    "description": "",
+                    "category": "Аниме",
+                }
+            ],
+        },
+    )
+    assert add_q.status_code == 201
+    q_id = add_q.json()["item"]["id"]
+
+    add_pl = client.post(
+        "/api/playlists",
+        json={"playlist_url": "https://www.youtube.com/playlist?list=PL_TEST", "title": "Тест"},
+    )
+    assert add_pl.status_code == 201
+    pl_id = add_pl.json()["playlist"]["id"]
+
+    calls_before_del = sync_mode["calls"]
+    assert client.delete(f"/api/queue/{q_id}").status_code == 200
+    assert client.delete(f"/api/playlists/{pl_id}").status_code == 200
+
+    ts_data = TombstoneStore(cfg.profile_dir).load()
+    assert q_id in ts_data["queue_deleted"]
+    assert pl_id in ts_data["playlists_deleted"]
+    assert sync_mode["calls"] > calls_before_del
+
+    # 7. Отключение -> 200, локальные JSON целы
+    disc = client.post("/api/cloud/yandex/disconnect")
+    assert disc.status_code == 200
+    assert disc.json()["cloud_sync"]["enabled"] is False
+    assert cfg.queue_path.is_file()
+    assert cfg.playlists_path.is_file()
+
+
+
 
 
 

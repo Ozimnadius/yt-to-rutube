@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from yt2rutube.yandex_disk import validate_yandex_client_id
+
 
 DEFAULT_ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_GITHUB_RELEASE_REPO = "Ozimnadius/yt-to-rutube"
@@ -118,6 +120,7 @@ class AppConfig:
     upload_engine: str = "auto"
     auto_check_updates: bool = True
     github_release_repo: str = DEFAULT_GITHUB_RELEASE_REPO
+    yandex_client_id: str | None = None
     app_data_dir: Path = field(default=None)  # type: ignore[assignment]
     data_dir: Path = field(default=None)  # type: ignore[assignment]
     bin_dir: Path = field(default=None)  # type: ignore[assignment]
@@ -156,7 +159,25 @@ _OVERRIDABLE_FIELDS = {
     "data_dir_override",
     "auto_check_updates",
     "github_release_repo",
+    "yandex_client_id",
 }
+
+
+def _normalize_yandex_client_id(raw: Any, *, strict: bool) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        if strict:
+            raise ValueError("Некорректный идентификатор приложения Яндекс OAuth.")
+        return None
+    if not raw.strip():
+        return None
+    try:
+        return validate_yandex_client_id(raw)
+    except ValueError:
+        if strict:
+            raise
+        return None
 
 
 def _normalize_data_dir_override(raw: Any) -> str | None:
@@ -188,6 +209,11 @@ def _read_raw_overrides(config_file: Path) -> dict[str, Any]:
             filtered["github_release_repo"] = validate_github_repo(filtered["github_release_repo"])
         except ValueError:
             filtered["github_release_repo"] = DEFAULT_GITHUB_RELEASE_REPO
+    if "yandex_client_id" in filtered:
+        filtered["yandex_client_id"] = _normalize_yandex_client_id(
+            filtered["yandex_client_id"],
+            strict=False,
+        )
     return filtered
 
 
@@ -294,6 +320,8 @@ def save_config_overrides(
                     merged[key] = bool(value)
                 elif key == "github_release_repo":
                     merged[key] = validate_github_repo(value)
+                elif key == "yandex_client_id":
+                    merged[key] = _normalize_yandex_client_id(value, strict=True)
                 else:
                     merged[key] = value
 

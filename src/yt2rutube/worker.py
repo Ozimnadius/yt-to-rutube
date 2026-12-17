@@ -53,6 +53,19 @@ from yt2rutube.updater import (
     update_yt_dlp_binary,
 )
 from yt2rutube.uploader import AuthRequiredError, UploadError
+from yt2rutube.yandex_disk import (
+    DEFAULT_YANDEX_CLIENT_ID,
+    PKCE_TTL_SEC,
+    PkceSession,
+    TombstoneStore,
+    YandexDiskSyncClient,
+    YandexSyncResult,
+    YandexTokenStore,
+    _parse_iso_utc,
+    create_pkce_session,
+    exchange_code_for_token,
+    get_disk_info,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -88,6 +101,11 @@ class WorkerSnapshot:
     update_op_kind: str | None = None
     update_op_progress_pct: float = 0.0
     update_op_message: str = ""
+    cloud_sync_enabled: bool = False
+    cloud_sync_status: str | None = None
+    cloud_sync_login: str | None = None
+    cloud_sync_last_at: str | None = None
+    cloud_sync_message: str = ""
 
 
 def _default_local_clock() -> datetime:
@@ -330,6 +348,8 @@ class QueueWorker:
         history_sync_interval_sec: float = 900.0,
         initial_update_check_delay_sec: float = 15.0,
         update_check_interval_sec: float = 43200.0,
+        cloud_sync_interval_sec: float = 300.0,
+        yandex_sync_client: Any | None = None,
     ) -> None:
         self.root_dir = Path(root_dir)
         self._uploader_factory = uploader_factory
@@ -345,17 +365,26 @@ class QueueWorker:
         self._history_sync_interval_sec = history_sync_interval_sec
         self._initial_update_check_delay_sec = float(initial_update_check_delay_sec)
         self._update_check_interval_sec = float(update_check_interval_sec)
+        self._cloud_sync_interval_sec = float(cloud_sync_interval_sec)
+        self._yandex_client: Any = (
+            yandex_sync_client if yandex_sync_client is not None else YandexDiskSyncClient()
+        )
         self._worker_started_monotonic: float = time.monotonic()
         self._last_series_check_monotonic: float = 0.0
         self._last_moderation_check_monotonic: float = 0.0
         self._last_history_sync_monotonic: float = 0.0
         self._last_update_check_monotonic: float = 0.0
+        self._last_cloud_sync_monotonic: float = 0.0
         self._initial_history_sync_done: bool = False
+        self._initial_cloud_sync_done: bool = False
 
         self._data_dir_lock = threading.RLock()
         self._profile_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._update_lock = threading.Lock()
+        self._cloud_lock = threading.Lock()
+        self._pkce_session: PkceSession | None = None
+        self._cloud_last_result: YandexSyncResult | None = None
         self._last_update_check: UpdateCheckResult | None = None
         self._last_update_check_repo: str | None = None
         self._update_in_progress: bool = False
@@ -372,10 +401,20 @@ class QueueWorker:
         self.history = HistoryStore(cfg.history_path)
         self.queue_store = QueueStore(cfg.queue_path)
         self.playlist_store = PlaylistStore(cfg.playlists_path)
+        initial_cloud_tokens = YandexTokenStore(cfg.profile_dir).load()
+        initial_cloud_state = self._yandex_client.load_sync_state(cfg.profile_dir)
         self._snapshot = WorkerSnapshot(
             daily_limit=cfg.daily_limit,
             schedule_enabled=cfg.schedule_enabled,
             schedule_time=cfg.schedule_time,
+            cloud_sync_enabled=initial_cloud_tokens is not None,
+            cloud_sync_status=None if initial_cloud_tokens is not None else "disabled",
+            cloud_sync_login=initial_cloud_tokens.login if initial_cloud_tokens is not None else None,
+            cloud_sync_last_at=(
+                initial_cloud_state.get("last_synced_at")
+                if initial_cloud_tokens is not None
+                else None
+            ),
         )
         self._refresh_schedule_counters(cfg)
 
@@ -517,6 +556,13 @@ class QueueWorker:
 
     def _run_loop(self) -> None:
         self._worker_started_monotonic = time.monotonic()
+        if not self._initial_cloud_sync_done and not self._stop_event.is_set():
+            self._initial_cloud_sync_done = True
+            try:
+                self.sync_yandex_background(force=True)
+            except Exception as exc:
+                logger.warning("Ошибка стартовой синхронизации с Яндекс Диском: %s", exc)
+
         if not self._initial_history_sync_done and not self._stop_event.is_set():
             self._initial_history_sync_done = True
             try:
@@ -531,6 +577,10 @@ class QueueWorker:
             try:
                 cmd, arg = self._cmd_queue.get(timeout=self._poll_interval_sec)
             except queue.Empty:
+                try:
+                    self.sync_yandex_background(force=False)
+                except Exception as exc:
+                    logger.warning("Ошибка фоновой синхронизации с Яндекс Диском: %s", exc)
                 try:
                     self.refresh_pending_moderation()
                 except Exception as exc:
@@ -696,6 +746,8 @@ class QueueWorker:
                 self._last_moderation_check_monotonic = 0.0
                 self._last_series_check_monotonic = 0.0
                 self._last_history_sync_monotonic = 0.0
+                with self._cloud_lock:
+                    self._last_cloud_sync_monotonic = 0.0
 
                 git_available = is_git_repo(new_cfg.data_dir)
                 current_state = self.get_snapshot().state
@@ -794,6 +846,260 @@ class QueueWorker:
             last_git_status=None if res.status == "not_a_repo" else res.status
         )
         return res
+
+    def _sync_backends(self, cfg: AppConfig, commit_msg: str) -> GitSyncResult:
+        """Синхронизирует изменения базы в Git (если подключён) и на Яндекс Диск (если подключён)."""
+        git_res = self._sync_data_to_git(cfg, commit_msg)
+        if YandexTokenStore(cfg.profile_dir).is_configured():
+            try:
+                self._sync_yandex_locked(cfg, update_stores=True)
+            except Exception as exc:
+                logger.warning("Ошибка синхронизации с Яндекс Диском после обновления базы: %s", exc)
+        return git_res
+
+    def record_cloud_deletion(self, kind: str, obj_id: str) -> None:
+        """Фиксирует маркер удаления (tombstone), если подключена синхронизация с Яндекс Диском."""
+        cfg = load_config(self.root_dir)
+        if not YandexTokenStore(cfg.profile_dir).is_configured():
+            return
+        try:
+            TombstoneStore(cfg.profile_dir).record_deletion(kind, obj_id)
+        except Exception as exc:
+            logger.warning("Не удалось записать маркер удаления %s/%s: %s", kind, obj_id, exc)
+
+    def _is_pkce_active(self, session: PkceSession | None) -> bool:
+        if session is None:
+            return False
+        exp = _parse_iso_utc(session.expires_at)
+        if exp is None:
+            return False
+        return exp > datetime.now(timezone.utc)
+
+    def get_yandex_disk_status(self) -> dict[str, Any]:
+        """Возвращает текущее состояние облачной синхронизации через Яндекс Диск (без сетевых вызовов)."""
+        cfg = load_config(self.root_dir)
+        tokens = YandexTokenStore(cfg.profile_dir).load()
+        sync_state = self._yandex_client.load_sync_state(cfg.profile_dir)
+        with self._cloud_lock:
+            last_res = self._cloud_last_result
+            pkce_active = self._is_pkce_active(self._pkce_session)
+
+        enabled = tokens is not None
+        if not enabled:
+            return {
+                "enabled": False,
+                "status": "disabled",
+                "login": None,
+                "display_name": None,
+                "last_synced_at": None,
+                "message": "",
+                "pulled": [],
+                "pushed": [],
+                "auth_pending": pkce_active,
+            }
+
+        status_val = last_res.status if last_res is not None else None
+        login_val = (last_res.login if last_res and last_res.login else tokens.login)
+        last_at = (
+            last_res.synced_at
+            if (last_res is not None and last_res.synced_at)
+            else sync_state.get("last_synced_at")
+        )
+        return {
+            "enabled": True,
+            "status": status_val,
+            "login": login_val,
+            "display_name": tokens.display_name or login_val,
+            "last_synced_at": last_at,
+            "message": last_res.message if last_res is not None else "",
+            "pulled": list(last_res.pulled) if last_res is not None else [],
+            "pushed": list(last_res.pushed) if last_res is not None else [],
+            "auth_pending": pkce_active,
+        }
+
+    def start_yandex_disk_auth(self) -> dict[str, Any]:
+        """Создаёт OAuth 2.0 PKCE-сессию (без client_secret) и возвращает ссылку авторизации."""
+        cfg = load_config(self.root_dir)
+        client_id = cfg.yandex_client_id or DEFAULT_YANDEX_CLIENT_ID
+        session = create_pkce_session(client_id=client_id)
+        with self._cloud_lock:
+            self._pkce_session = session
+        return {
+            "auth_url": session.auth_url,
+            "expires_in_sec": PKCE_TTL_SEC,
+        }
+
+    def _sync_yandex_locked(
+        self,
+        cfg: AppConfig,
+        *,
+        client: Any | None = None,
+        update_stores: bool = True,
+    ) -> YandexSyncResult:
+        """Выполняет синхронизацию с Яндекс Диском под уже удерживаемым _data_dir_lock."""
+        res: YandexSyncResult = self._yandex_client.sync_all(cfg, client=client)
+        now_mono = time.monotonic()
+        with self._cloud_lock:
+            self._cloud_last_result = res
+            self._last_cloud_sync_monotonic = now_mono
+
+        if res.status == "disabled":
+            self._update_snapshot(
+                cloud_sync_enabled=False,
+                cloud_sync_status="disabled",
+                cloud_sync_login=None,
+                cloud_sync_last_at=None,
+                cloud_sync_message="",
+            )
+        else:
+            sync_state = self._yandex_client.load_sync_state(cfg.profile_dir)
+            effective_last_at = res.synced_at or sync_state.get("last_synced_at")
+            self._update_snapshot(
+                cloud_sync_enabled=True,
+                cloud_sync_status=res.status,
+                cloud_sync_login=res.login,
+                cloud_sync_last_at=effective_last_at,
+                cloud_sync_message=res.message,
+            )
+
+        if res.pulled and update_stores:
+            self.history = HistoryStore(cfg.history_path)
+            self.queue_store = QueueStore(cfg.queue_path)
+            self.playlist_store = PlaylistStore(cfg.playlists_path)
+            self._refresh_schedule_counters(cfg)
+        return res
+
+    def complete_yandex_disk_auth(
+        self,
+        code: str,
+        client: Any | None = None,
+    ) -> dict[str, Any]:
+        """Завершает подключение Яндекс Диска: обменивает PKCE-код, сохраняет токен и делает первую синхронизацию."""
+        clean_code = (code or "").strip()
+        if not clean_code:
+            raise ValueError("Введите код подтверждения Яндекса.")
+
+        with self._cloud_lock:
+            session = self._pkce_session
+            if not self._is_pkce_active(session):
+                self._pkce_session = None
+                session = None
+
+        if session is None:
+            raise ValueError(
+                "Сессия подключения Яндекс Диска не найдена или истекла. Нажмите «Подключить Яндекс Диск» снова."
+            )
+
+        busy_msg = "Нельзя подключать Яндекс Диск во время активной загрузки или синхронизации."
+        if self.get_snapshot().state == "running":
+            raise ProfileBusyError(busy_msg)
+        if not self._data_dir_lock.acquire(blocking=False):
+            raise ProfileBusyError(busy_msg)
+
+        try:
+            if self.get_snapshot().state == "running":
+                raise ProfileBusyError(busy_msg)
+
+            cfg = load_config(self.root_dir)
+            tokens = exchange_code_for_token(
+                clean_code,
+                session.code_verifier,
+                client_id=session.client_id,
+                client=client,
+            )
+            info = get_disk_info(tokens.access_token, client=client)
+            tokens.login = info.get("login")
+            tokens.display_name = info.get("display_name")
+            YandexTokenStore(cfg.profile_dir).save(tokens)
+
+            with self._cloud_lock:
+                self._pkce_session = None
+
+            sync_res = self._sync_yandex_locked(cfg, client=client, update_stores=True)
+            return {
+                "cloud_sync": self.get_yandex_disk_status(),
+                "sync": asdict(sync_res),
+                "worker": asdict(self.get_snapshot()),
+            }
+        finally:
+            self._data_dir_lock.release()
+
+    def sync_yandex_disk_now(self, client: Any | None = None) -> dict[str, Any]:
+        """Выполняет немедленную ручную синхронизацию базы с Яндекс Диском."""
+        busy_msg = "Нельзя запускать синхронизацию с Яндекс Диском во время активной загрузки."
+        if self.get_snapshot().state == "running":
+            raise ProfileBusyError(busy_msg)
+        if not self._data_dir_lock.acquire(blocking=False):
+            raise ProfileBusyError(busy_msg)
+
+        try:
+            if self.get_snapshot().state == "running":
+                raise ProfileBusyError(busy_msg)
+            cfg = load_config(self.root_dir)
+            res = self._sync_yandex_locked(cfg, client=client, update_stores=True)
+            return {
+                "cloud_sync": self.get_yandex_disk_status(),
+                "sync": asdict(res),
+                "worker": asdict(self.get_snapshot()),
+            }
+        finally:
+            self._data_dir_lock.release()
+
+    def sync_yandex_background(
+        self,
+        *,
+        force: bool = False,
+        client: Any | None = None,
+    ) -> YandexSyncResult | None:
+        """Тихая фоновая синхронизация с Яндекс Диском (без исключений и без блокировки воркера)."""
+        if self.get_snapshot().state == "running":
+            return None
+
+        cfg = load_config(self.root_dir)
+        if not YandexTokenStore(cfg.profile_dir).is_configured():
+            return None
+
+        now_mono = time.monotonic()
+        with self._cloud_lock:
+            last_mono = self._last_cloud_sync_monotonic
+        if not force and last_mono > 0 and (now_mono - last_mono) < self._cloud_sync_interval_sec:
+            return None
+
+        if not self._data_dir_lock.acquire(blocking=False):
+            return None
+
+        try:
+            if self.get_snapshot().state == "running":
+                return None
+            active_cfg = load_config(self.root_dir)
+            return self._sync_yandex_locked(active_cfg, client=client, update_stores=True)
+        except Exception as exc:
+            logger.warning("Тихая синхронизация с Яндекс Диском завершилась ошибкой: %s", exc)
+            return None
+        finally:
+            self._data_dir_lock.release()
+
+    def disconnect_yandex_disk(self) -> dict[str, Any]:
+        """Отключает Яндекс Диск на этом ПК, удаляя локальные токены и кэш md5 (файлы базы не трогает)."""
+        cfg = load_config(self.root_dir)
+        YandexTokenStore(cfg.profile_dir).clear()
+        self._yandex_client.clear_sync_state(cfg.profile_dir)
+        with self._cloud_lock:
+            self._pkce_session = None
+            self._cloud_last_result = None
+            self._last_cloud_sync_monotonic = 0.0
+        self._update_snapshot(
+            cloud_sync_enabled=False,
+            cloud_sync_status="disabled",
+            cloud_sync_login=None,
+            cloud_sync_last_at=None,
+            cloud_sync_message="",
+        )
+        return {
+            "disconnected": True,
+            "cloud_sync": self.get_yandex_disk_status(),
+            "worker": asdict(self.get_snapshot()),
+        }
 
     def process_item(self, item_id: str, trigger: str = "manual") -> QueueItem:
         """Выполняет одну карточку очереди (одиночный ролик или весь сериал)."""
@@ -982,7 +1288,7 @@ class QueueWorker:
                         error=str(exc),
                     )
                 paused_item = q_store.set_item_status(item.id, "paused_auth")
-                self._sync_data_to_git(
+                self._sync_backends(
                     cfg,
                     f"chore(queue): пауза авторизации на задаче {item.id}",
                 )
@@ -1024,7 +1330,7 @@ class QueueWorker:
                             )
                         )
                 failed_item = q_store.set_item_status(item.id, "failed")
-                self._sync_data_to_git(
+                self._sync_backends(
                     cfg,
                     f"chore(queue): ошибка задачи {item.id}",
                 )
@@ -1042,7 +1348,7 @@ class QueueWorker:
                 v0 = item.videos[0]
                 if v0.status in _LIVE_VIDEO_STATUSES:
                     waiting_item = q_store.set_item_status(item.id, v0.status)
-                    self._sync_data_to_git(
+                    self._sync_backends(
                         cfg,
                         f"chore(queue): видео на этапе {v0.status} ({item.id})",
                     )
@@ -1062,7 +1368,7 @@ class QueueWorker:
                     card_st = "rejected" if v0.status == "rejected" else "failed"
                     card_st_ru = "отклонено модерацией" if card_st == "rejected" else "ошибка"
                     stopped_item = q_store.set_item_status(item.id, card_st)
-                    self._sync_data_to_git(
+                    self._sync_backends(
                         cfg,
                         f"chore(queue): видео остановлено со статусом {card_st} ({item.id})",
                     )
@@ -1081,7 +1387,7 @@ class QueueWorker:
                 agg_status = _compute_series_card_status(item.videos)
                 if agg_status in _LIVE_VIDEO_STATUSES:
                     waiting_item = q_store.set_item_status(item.id, agg_status)
-                    self._sync_data_to_git(
+                    self._sync_backends(
                         cfg,
                         f"chore(queue): серии на этапе {agg_status} ({item.id})",
                     )
@@ -1102,7 +1408,7 @@ class QueueWorker:
 
                 if agg_status in {"rejected", "failed"}:
                     stopped_item = q_store.set_item_status(item.id, agg_status)
-                    self._sync_data_to_git(
+                    self._sync_backends(
                         cfg,
                         f"chore(queue): сериал остановлен со статусом {agg_status} ({item.id})",
                     )
@@ -1122,7 +1428,7 @@ class QueueWorker:
 
                 if not series_ready:
                     waiting_item = q_store.set_item_status(item.id, "awaiting_series")
-                    self._sync_data_to_git(
+                    self._sync_backends(
                         cfg,
                         f"chore(queue): ожидание модерации для режима Сериал {item.id}",
                     )
@@ -1142,7 +1448,8 @@ class QueueWorker:
 
             done_item = q_store.set_item_status(item.id, "published")
             q_store.remove(item.id)
-            self._sync_data_to_git(
+            self.record_cloud_deletion("queue", item.id)
+            self._sync_backends(
                 cfg,
                 f"chore(queue): опубликована и очищена задача {item.id}",
             )
@@ -1179,6 +1486,7 @@ class QueueWorker:
             stale_singles = [it for it in items if it.kind == "single" and it.status == "published"]
             for st_it in stale_singles:
                 q_store.remove(st_it.id)
+                self.record_cloud_deletion("queue", st_it.id)
             if stale_singles:
                 items = q_store.list_items()
 
@@ -1193,7 +1501,7 @@ class QueueWorker:
 
         if not candidates:
             if stale_singles and sync_git:
-                self._sync_data_to_git(cfg, "chore(queue): очистка завершённых карточек очереди")
+                self._sync_backends(cfg, "chore(queue): очистка завершённых карточек очереди")
             return (0, bool(stale_singles))
 
         self._update_snapshot(
@@ -1285,6 +1593,7 @@ class QueueWorker:
                 if v0.status == "published":
                     h_store.update_status(v0.youtube_id, "published", error=None)
                     q_store.remove(cur.id)
+                    self.record_cloud_deletion("queue", cur.id)
                     finalized += 1
                     git_dirty = True
                 elif v0.status != cur.status:
@@ -1328,6 +1637,7 @@ class QueueWorker:
                     continue
                 if ready:
                     q_store.remove(cur.id)
+                    self.record_cloud_deletion("queue", cur.id)
                     finalized += 1
                     series_finalized += 1
                     git_dirty = True
@@ -1339,7 +1649,7 @@ class QueueWorker:
                 msg = f"chore(queue): завершена модерация и очищена очередь ({finalized})"
             else:
                 msg = "chore(queue): обновлены статусы обработки и модерации RUTUBE"
-            self._sync_data_to_git(cfg, msg)
+            self._sync_backends(cfg, msg)
 
         if series_finalized > 0:
             self._update_snapshot(
@@ -1566,7 +1876,7 @@ class QueueWorker:
                     if updated > 0
                     else "chore(queue): обновлены статусы очереди RUTUBE"
                 )
-                self._sync_data_to_git(cfg, commit_msg)
+                self._sync_backends(cfg, commit_msg)
 
             summary = {
                 "checked": checked,
@@ -1764,7 +2074,13 @@ class QueueWorker:
                 last_git_status=None if pull_res.status == "not_a_repo" else pull_res.status,
             )
 
-        # Перечитываем историю после git pull: слот мог быть закрыт вторым ПК
+        if YandexTokenStore(cfg.profile_dir).is_configured():
+            try:
+                self._sync_yandex_locked(cfg, update_stores=True)
+            except Exception as exc:
+                logger.warning("Ошибка синхронизации с Яндекс Диском перед расписанием: %s", exc)
+
+        # Перечитываем историю после git pull и облачной синхронизации: слот мог быть закрыт вторым ПК
         h_store = HistoryStore(cfg.history_path)
         if h_store.count_scheduled_batches_on_date(today_iso, tz_info=now.tzinfo) >= cfg.daily_limit:
             self._refresh_schedule_counters(cfg)

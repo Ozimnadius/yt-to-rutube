@@ -150,3 +150,33 @@ def test_config_update_settings_defaults_validation_and_persistence(tmp_path: Pa
     assert safe_cfg.github_release_repo == DEFAULT_GITHUB_RELEASE_REPO
     assert safe_cfg.auto_check_updates is False
 
+
+def test_config_yandex_client_id_validation_and_persistence(tmp_path: Path) -> None:
+    import pytest
+    from yt2rutube.config import save_config_overrides
+
+    cfg = load_config(root_dir=tmp_path)
+    assert cfg.yandex_client_id is None
+
+    custom_id = "0123456789abcdef0123456789abcdef"
+    saved = save_config_overrides(tmp_path, {"yandex_client_id": f"  {custom_id}  "})
+    assert saved.yandex_client_id == custom_id
+    assert load_config(root_dir=tmp_path).yandex_client_id == custom_id
+
+    # Сброс в None через пустую строку
+    reset = save_config_overrides(tmp_path, {"yandex_client_id": "   "})
+    assert reset.yandex_client_id is None
+    assert load_config(root_dir=tmp_path).yandex_client_id is None
+
+    # Невалидный идентификатор -> ValueError
+    with pytest.raises(ValueError):
+        save_config_overrides(tmp_path, {"yandex_client_id": "not-a-hex-id"})
+
+    # Повреждённое значение в config.json безопасно откатывается в None при чтении
+    (tmp_path / "config.json").write_text(
+        json.dumps({"yandex_client_id": "bad!!id"}),
+        encoding="utf-8",
+    )
+    assert load_config(root_dir=tmp_path).yandex_client_id is None
+
+
