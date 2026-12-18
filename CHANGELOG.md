@@ -5,6 +5,7 @@
 ## [Невыпущено]
 
 ### Добавлено
+- Англоязычная документация `README.en.md` с переключателем языка в `README.md` для международного поиска на GitHub и зарубежных AI-поисковиков.
 - Одностраничный лендинг проекта в папке `site/` (`index.html`, `styles.css`, `app.js`, `robots.txt`, `sitemap.xml`, `llms.txt`, `og-image.png`, `.nojekyll`) с микроразметкой JSON-LD (`SoftwareApplication` и `FAQPage`), поддержкой светлой и тёмной темы, интерактивным превью интерфейса, метатегами Яндекс Вебмастера, Google Search Console и Bing Webmaster Tools, счётчиком Яндекс Метрики и автодеплоем на GitHub Pages с уведомлением Bing и Яндекса по протоколу `IndexNow` через `.github/workflows/pages.yml`.
 
 ### Изменено

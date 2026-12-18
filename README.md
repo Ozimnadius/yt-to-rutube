@@ -1,5 +1,7 @@
 # yt-to-rutube - программа для переноса видео, плейлистов и сериалов с YouTube на RUTUBE
 
+**Язык:** Русский | [English](README.en.md)
+
 [![Последний релиз](https://img.shields.io/github/v/release/Ozimnadius/yt-to-rutube?label=Релиз)](https://github.com/Ozimnadius/yt-to-rutube/releases/latest)
 [![Платформа Windows](https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6)](https://github.com/Ozimnadius/yt-to-rutube/releases/latest)
 [![Лицензия MIT](https://img.shields.io/github/license/Ozimnadius/yt-to-rutube?label=Лицензия)](LICENSE)
