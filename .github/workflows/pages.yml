@@ -19,12 +19,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Сборка и публикация site/ в GitHub Pages
+  build:
+    name: Проверка и упаковка папки site/
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Получить исходный код
         uses: actions/checkout@v4
@@ -40,6 +37,14 @@ jobs:
         with:
           path: site
 
+  deploy:
+    name: Публикация в GitHub Pages и IndexNow
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
       - name: Опубликовать в GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
