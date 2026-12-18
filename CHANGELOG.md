@@ -5,7 +5,7 @@
 ## [Невыпущено]
 
 ### Добавлено
-- Одностраничный лендинг проекта в папке `site/` (`index.html`, `styles.css`, `app.js`, `robots.txt`, `sitemap.xml`, `llms.txt`, `og-image.png`, `.nojekyll`) с микроразметкой JSON-LD (`SoftwareApplication` и `FAQPage`), поддержкой светлой и тёмной темы, интерактивным превью интерфейса, метатегами Яндекс Вебмастера и Google Search Console, счётчиком Яндекс Метрики и автодеплоем на GitHub Pages с уведомлением Bing и Яндекса по протоколу `IndexNow` через `.github/workflows/pages.yml`.
+- Одностраничный лендинг проекта в папке `site/` (`index.html`, `styles.css`, `app.js`, `robots.txt`, `sitemap.xml`, `llms.txt`, `og-image.png`, `.nojekyll`) с микроразметкой JSON-LD (`SoftwareApplication` и `FAQPage`), поддержкой светлой и тёмной темы, интерактивным превью интерфейса, метатегами Яндекс Вебмастера, Google Search Console и Bing Webmaster Tools, счётчиком Яндекс Метрики и автодеплоем на GitHub Pages с уведомлением Bing и Яндекса по протоколу `IndexNow` через `.github/workflows/pages.yml`.
 
 ### Изменено
 - Обновлён `README.md` для лучшей читаемости и индексации в поиске (Яндекс / Google): расширен заголовок H1, добавлены бейджи, ссылка на страницу проекта и быстрая навигация, таблица сравнения со встроенным переносом RUTUBE, пункт об облачной синхронизации через Яндекс Диск в списке возможностей и раздел частых вопросов (FAQ).
