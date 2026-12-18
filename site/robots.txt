@@ -1,0 +1,7 @@
+User-agent: Yandex
+Allow: /
+
+User-agent: *
+Allow: /
+
+Sitemap: https://ozimnadius.github.io/yt-to-rutube/sitemap.xml

@@ -34,9 +34,12 @@ jobs:
           pip install -e ".[dev]"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Проверить синтаксис фронтенда app.js
+      - name: Проверить синтаксис фронтенда app.js и лендинга site/app.js
         shell: pwsh
-        run: node --check src/yt2rutube/static/app.js
+        run: |
+          node --check src/yt2rutube/static/app.js
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --check site/app.js
 
       - name: Запустить полный набор тестов pytest
         shell: pwsh
