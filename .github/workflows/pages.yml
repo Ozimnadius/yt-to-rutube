@@ -43,3 +43,18 @@ jobs:
       - name: Опубликовать в GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
+
+      - name: Уведомить Bing и Яндекс через IndexNow
+        continue-on-error: true
+        run: |
+          curl --fail --silent --show-error -X POST "https://api.indexnow.org/indexnow" \
+            -H "Content-Type: application/json; charset=utf-8" \
+            -d '{
+              "host": "ozimnadius.github.io",
+              "key": "096153158c0f382a4adc819e4027273a",
+              "keyLocation": "https://ozimnadius.github.io/096153158c0f382a4adc819e4027273a.txt",
+              "urlList": [
+                "https://ozimnadius.github.io/yt-to-rutube/",
+                "https://ozimnadius.github.io/"
+              ]
+            }'
