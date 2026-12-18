@@ -7,7 +7,7 @@
   <meta name="description" content="Бесплатная программа для Windows с открытым исходным кодом: автоматический перенос видео, плейлистов и сериалов с YouTube на RUTUBE по расписанию, с русской озвучкой, режимом Сериал и синхронизацией через Яндекс Диск.">
   <meta name="robots" content="index, follow">
   <link rel="canonical" href="https://ozimnadius.github.io/yt-to-rutube/">
-  <!-- После регистрации сайта в Яндекс Вебмастере добавьте сюда метатег yandex-verification -->
+  <meta name="yandex-verification" content="6263ad19c796599f">
 
   <meta name="theme-color" content="#3862e0" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#111622" media="(prefers-color-scheme: dark)">
@@ -610,7 +610,19 @@
     </div>
   </footer>
 
-  <!-- После создания счётчика Яндекс Метрики вставьте его код перед закрывающим тегом body -->
+  <!-- Yandex.Metrika counter -->
+  <script type="text/javascript">
+    (function(m,e,t,r,i,k,a){
+      m[i]=m[i]||function(){(m[i].a=m[i].a||[]).push(arguments)};
+      m[i].l=1*new Date();
+      for (var j = 0; j < document.scripts.length; j++) {if (document.scripts[j].src === r) { return; }}
+      k=e.createElement(t),a=e.getElementsByTagName(t)[0],k.async=1,k.src=r,a.parentNode.insertBefore(k,a)
+    })(window, document, 'script', 'https://mc.yandex.ru/metrika/tag.js?id=115181040', 'ym');
+
+    ym(115181040, 'init', {ssr:true, webvisor:true, clickmap:true, ecommerce:"dataLayer", referrer: document.referrer, url: location.href, accurateTrackBounce:true, trackLinks:true});
+  </script>
+  <noscript><div><img src="https://mc.yandex.ru/watch/115181040" style="position:absolute; left:-9999px;" alt="" /></div></noscript>
+  <!-- /Yandex.Metrika counter -->
   <script src="app.js" defer></script>
 </body>
 </html>
